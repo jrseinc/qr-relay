@@ -1,6 +1,8 @@
-// Frame: QRR1|<id>|<index>|<total>|<crc32 of whole payload>|<chunk text>
-const HEAD = /^QRR1\|([a-z0-9]+)\|(\d+)\|(\d+)\|([0-9a-f]{8})\|/
+// Frame: QRR1|<id>|<index>|<total>|<crc32 of whole payload>|<kind t=text f=file>|<chunk text>
+const HEAD = /^QRR1\|([a-z0-9]+)\|(\d+)\|(\d+)\|([0-9a-f]{8})\|([tf])\|/
 export const CHUNK_BYTES = 500
+export const MAX_FRAMES = 10_000 // ~3.7 MB of file; about 50 min at Normal speed
+export type Kind = 't' | 'f'
 
 const TABLE = Array.from({ length: 256 }, (_, n) => {
   for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1
@@ -30,33 +32,33 @@ function split(text: string, max: number) {
   return out
 }
 
-export function encode(text: string, max = CHUNK_BYTES) {
+export function encode(text: string, kind: Kind = 't', max = CHUNK_BYTES) {
   const id = Math.random().toString(36).slice(2, 6)
   const crc = checksum(text)
   const chunks = split(text, max)
   return {
     crc,
     bytes: new TextEncoder().encode(text).length,
-    frames: chunks.map((c, i) => `QRR1|${id}|${i}|${chunks.length}|${crc}|${c}`),
+    frames: chunks.map((c, i) => `QRR1|${id}|${i}|${chunks.length}|${crc}|${kind}|${c}`),
   }
 }
 
-export type Rx = { id: string; total: number; crc: string; parts: (string | undefined)[] }
-export type Done = { text: string; crc: string | null; ok: boolean }
+export type Rx = { id: string; total: number; crc: string; kind: Kind; parts: (string | undefined)[] }
+export type Done = { text: string; crc: string | null; ok: boolean; kind: Kind }
 
 // Feed one scanned string. Returns the updated receive state, plus the result once complete.
 export function receive(rx: Rx | null, raw: string): { rx: Rx | null; done?: Done } {
   const m = HEAD.exec(raw)
-  if (!m) return { rx: null, done: { text: raw, crc: null, ok: true } } // plain QR from anywhere
-  const [head, id, i, n, crc] = m
+  if (!m) return { rx: null, done: { text: raw, crc: null, ok: true, kind: 't' } } // plain QR from anywhere
+  const [head, id, i, n, crc, kind] = m as unknown as [string, string, string, string, string, Kind]
   const total = Number(n)
-  if (Number(i) >= total || total > 10_000) return { rx } // malformed frame, ignore
-  const base = rx?.id === id ? rx : { id, total, crc, parts: Array<string | undefined>(total).fill(undefined) }
+  if (Number(i) >= total || total > MAX_FRAMES) return { rx } // malformed frame, ignore
+  const base = rx?.id === id ? rx : { id, total, crc, kind, parts: Array<string | undefined>(total).fill(undefined) }
   if (base.parts[Number(i)] !== undefined) return { rx: base } // duplicate frame
   const parts = base.parts.slice()
   parts[Number(i)] = raw.slice(head.length)
   const next = { ...base, parts }
   if (parts.includes(undefined)) return { rx: next }
   const text = next.parts.join('')
-  return { rx: null, done: { text, crc, ok: checksum(text) === crc } }
+  return { rx: null, done: { text, crc, ok: checksum(text) === crc, kind: next.kind } }
 }

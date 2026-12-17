@@ -61,7 +61,7 @@ function Home() {
           Phone to laptop by camera. No server in between.
         </h1>
         <p className="mt-3 max-w-[60ch] text-[17px] text-muted-foreground">
-          Send a password, a link or a text file as QR codes. Short text fits in one code; longer text plays as a loop, checked end to end with a checksum.
+          Send a password, a link or a file as QR codes. Short text fits in one code; longer text plays as a loop, checked end to end with a checksum.
         </p>
       </div>
 

@@ -2,7 +2,7 @@
 
 Send text from one device to another through QR codes: a password or link from your phone to your laptop, with no server, account or paste bin in between. The data travels only from one screen to the other device's camera.
 
-- **Send** (phone): type, paste or load a text file. Short text fits in one QR code; longer text plays as a looping sequence.
+- **Send** (phone): type or paste text, or attach any file up to about 3.7 MB. Short text fits in one QR code; longer text plays as a looping sequence.
 - **Receive** (laptop): scans with the webcam, collects codes in any order, and verifies the result with a CRC32 checksum.
 
 Everything runs in the browser. Nothing is uploaded or stored.
