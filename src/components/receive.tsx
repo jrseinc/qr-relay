@@ -1,0 +1,149 @@
+import { useEffect, useRef, useState } from 'react'
+import { Check, Copy, ExternalLink, RotateCcw, ShieldAlert } from 'lucide-react'
+import QrScanner from 'qr-scanner'
+import { Button } from '@/components/ui/button'
+import { Textarea } from '@/components/ui/textarea'
+import { PhoneLink } from '@/components/qr'
+import { receive, type Done, type Rx } from '@/lib/protocol'
+import { cn } from '@/lib/utils'
+
+export function Receive() {
+  const video = useRef<HTMLVideoElement>(null)
+  const rxRef = useRef<Rx | null>(null)
+  const [rx, setRx] = useState<Rx | null>(null)
+  const [done, setDone] = useState<Done | null>(null)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (done) return
+    if (!window.isSecureContext) {
+      setError('The camera only works on HTTPS or localhost. Open this page on the laptop via localhost, or deploy it with HTTPS.')
+      return
+    }
+    const scanner = new QrScanner(
+      video.current!,
+      ({ data }) => {
+        const res = receive(rxRef.current, data)
+        if (res.rx !== rxRef.current) setRx((rxRef.current = res.rx))
+        if (res.done) setDone(res.done)
+      },
+      {
+        returnDetailedScanResult: true,
+        preferredCamera: 'environment',
+        maxScansPerSecond: 20,
+        // Scan the whole frame at full resolution: dense codes don't survive the default 400px downscale.
+        calculateScanRegion: (v) => ({
+          x: 0, y: 0, width: v.videoWidth, height: v.videoHeight,
+          downScaledWidth: v.videoWidth, downScaledHeight: v.videoHeight,
+        }),
+      },
+    )
+    scanner.start().catch((e) => setError(`Couldn't start the camera: ${e}`))
+    return () => scanner.destroy()
+  }, [done])
+
+  const reset = () => {
+    rxRef.current = null
+    setRx(null)
+    setDone(null)
+  }
+
+  const got = rx ? rx.parts.filter((p) => p !== undefined).length : 0
+
+  return (
+    <div className="grid gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+      <div className="flex flex-col gap-4">
+        {done ? (
+          <Result done={done} onReset={reset} />
+        ) : (
+          <>
+            <div className="relative aspect-video overflow-hidden rounded-3xl bg-[#04140d]">
+              <video ref={video} muted playsInline className="size-full object-cover" />
+              {!error && <Corners />}
+              {error && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 p-6 text-center text-white">
+                  <ShieldAlert className="size-8 text-blush" />
+                  <p className="max-w-md text-[15px]">{error}</p>
+                </div>
+              )}
+            </div>
+            <div className="rounded-3xl bg-muted p-5">
+              <p className="text-xl leading-tight font-extrabold">
+                {rx ? `Receiving: ${got} of ${rx.total} codes` : 'Waiting for a QR code'}
+              </p>
+              <p className="mt-1 text-[15px] text-muted-foreground">
+                {rx ? 'Keep the phone steady. Missed codes come round again in the loop.' : 'Hold the phone up to the camera with the code showing.'}
+              </p>
+              {rx && (
+                <div className="mt-4 grid grid-cols-[repeat(auto-fill,minmax(14px,1fr))] gap-1" aria-hidden>
+                  {rx.parts.map((p, i) => (
+                    <div key={i} className={cn('aspect-square rounded-[3px]', p === undefined ? 'bg-border' : 'bg-brand')} />
+                  ))}
+                </div>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+      <PhoneLink className="self-start" />
+    </div>
+  )
+}
+
+function Result({ done, onReset }: { done: Done; onReset: () => void }) {
+  const [copied, setCopied] = useState(false)
+  const url = /^https?:\/\/\S+$/.test(done.text.trim()) ? done.text.trim() : null
+
+  return (
+    <>
+      <div className={cn('rounded-3xl p-6', done.ok ? 'bg-brand text-brand-ink' : 'bg-destructive text-white')}>
+        <p className="text-4xl leading-[1.05] font-extrabold">
+          {!done.ok ? 'Checksum mismatch' : done.crc ? 'Received and verified' : 'Received'}
+        </p>
+        <p className="mt-2 text-[15px]">
+          {done.crc ? (
+            <>
+              Checksum <code className="rounded bg-black/10 px-1.5 py-0.5 font-mono font-semibold">{done.crc}</code>{' '}
+              {done.ok ? 'matches the sender.' : "doesn't match. Scan again."}
+            </>
+          ) : (
+            'A plain QR code from another app, so there is no checksum to verify.'
+          )}
+        </p>
+      </div>
+      <label htmlFor="received-text" className="sr-only">Received text</label>
+      <Textarea id="received-text" readOnly value={done.text} className="max-h-[50vh] min-h-32 rounded-2xl p-4 font-mono text-base!" />
+      <div className="flex flex-wrap gap-2">
+        <Button
+          className="h-11 px-4 text-[15px]"
+          onClick={async () => {
+            await navigator.clipboard.writeText(done.text)
+            setCopied(true)
+          }}
+        >
+          {copied ? <Check /> : <Copy />} {copied ? 'Copied' : 'Copy'}
+        </Button>
+        {url && (
+          <Button variant="outline" className="h-11 px-4 text-[15px]" onClick={() => window.open(url, '_blank', 'noopener')}>
+            <ExternalLink /> Open link
+          </Button>
+        )}
+        <Button variant="ghost" className="h-11 px-4 text-[15px]" onClick={onReset}>
+          <RotateCcw /> Scan another
+        </Button>
+      </div>
+    </>
+  )
+}
+
+function Corners() {
+  const c = 'absolute size-10 border-brand'
+  return (
+    <div className="pointer-events-none absolute inset-[12%_22%]">
+      <div className={cn(c, 'top-0 left-0 rounded-tl-xl border-t-4 border-l-4')} />
+      <div className={cn(c, 'top-0 right-0 rounded-tr-xl border-t-4 border-r-4')} />
+      <div className={cn(c, 'bottom-0 left-0 rounded-bl-xl border-b-4 border-l-4')} />
+      <div className={cn(c, 'right-0 bottom-0 rounded-br-xl border-r-4 border-b-4')} />
+    </div>
+  )
+}

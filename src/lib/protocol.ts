@@ -1,0 +1,62 @@
+// Frame: QRR1|<id>|<index>|<total>|<crc32 of whole payload>|<chunk text>
+const HEAD = /^QRR1\|([a-z0-9]+)\|(\d+)\|(\d+)\|([0-9a-f]{8})\|/
+export const CHUNK_BYTES = 500
+
+const TABLE = Array.from({ length: 256 }, (_, n) => {
+  for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1
+  return n >>> 0
+})
+
+// CRC32, not SHA-256: crypto.subtle is missing on plain-http LAN pages (phone via dev server).
+export function checksum(text: string) {
+  let c = ~0
+  for (const b of new TextEncoder().encode(text)) c = TABLE[(c ^ b) & 0xff] ^ (c >>> 8)
+  return (~c >>> 0).toString(16).padStart(8, '0')
+}
+
+const utf8Len = (cp: number) => (cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4)
+
+// Split on code points so no chunk ends mid-character.
+function split(text: string, max: number) {
+  const out: string[] = []
+  let cur = '', size = 0
+  for (const ch of text) {
+    const b = utf8Len(ch.codePointAt(0)!)
+    if (size + b > max && cur) { out.push(cur); cur = ''; size = 0 }
+    cur += ch
+    size += b
+  }
+  out.push(cur)
+  return out
+}
+
+export function encode(text: string, max = CHUNK_BYTES) {
+  const id = Math.random().toString(36).slice(2, 6)
+  const crc = checksum(text)
+  const chunks = split(text, max)
+  return {
+    crc,
+    bytes: new TextEncoder().encode(text).length,
+    frames: chunks.map((c, i) => `QRR1|${id}|${i}|${chunks.length}|${crc}|${c}`),
+  }
+}
+
+export type Rx = { id: string; total: number; crc: string; parts: (string | undefined)[] }
+export type Done = { text: string; crc: string | null; ok: boolean }
+
+// Feed one scanned string. Returns the updated receive state, plus the result once complete.
+export function receive(rx: Rx | null, raw: string): { rx: Rx | null; done?: Done } {
+  const m = HEAD.exec(raw)
+  if (!m) return { rx: null, done: { text: raw, crc: null, ok: true } } // plain QR from anywhere
+  const [head, id, i, n, crc] = m
+  const total = Number(n)
+  if (Number(i) >= total || total > 10_000) return { rx } // malformed frame, ignore
+  const base = rx?.id === id ? rx : { id, total, crc, parts: Array<string | undefined>(total).fill(undefined) }
+  if (base.parts[Number(i)] !== undefined) return { rx: base } // duplicate frame
+  const parts = base.parts.slice()
+  parts[Number(i)] = raw.slice(head.length)
+  const next = { ...base, parts }
+  if (parts.includes(undefined)) return { rx: next }
+  const text = next.parts.join('')
+  return { rx: null, done: { text, crc, ok: checksum(text) === crc } }
+}
