@@ -7,7 +7,7 @@ export function Qr({ text, className, label, ecl = 'M' }: { text: string; classN
   const ref = useRef<HTMLCanvasElement>(null)
   // Layout effect: draw before the browser paints, so a new code never shows as a blank canvas.
   useLayoutEffect(() => {
-    QRCode.toCanvas(ref.current!, text, { errorCorrectionLevel: ecl, margin: 2, width: 720 })
+    QRCode.toCanvas(ref.current!, text, { errorCorrectionLevel: ecl, margin: 2, scale: 8 }) // whole pixels per square, at any version
   }, [text, ecl])
   return (
     <canvas

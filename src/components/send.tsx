@@ -5,7 +5,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { FilePreview } from '@/components/file-preview'
 import { Qr } from '@/components/qr'
 import { packFile } from '@/lib/file'
-import { encode, FRAME_ECL, MAX_BLOCKS, stamp } from '@/lib/protocol'
+import { encode, FRAME_ECL, MAX_BLOCKS, SIZES, stamp } from '@/lib/protocol'
 import { Listener, tagOf, TUNE, tuneOf } from '@/lib/sound'
 import { LADDER, START_LEVEL } from '@/lib/auto'
 import { cn, fmtBytes, fmtDuration } from '@/lib/utils'
@@ -25,6 +25,8 @@ const GRIDS = [
   { label: '4', value: 4 },
 ]
 const AUTO = { label: 'Auto', value: 0 } // first in both groups: the receiver picks speed and codes on screen
+// Bigger QR versions carry more per code (×1, ×1.8, ×2.8, ×4.3) with smaller squares: a sharp, steady camera needed.
+const DENSITIES = ['Normal', 'Dense', 'Denser', 'Densest'].map((label, value) => ({ label, value }))
 const MAX_FILE = 20 * 1024 ** 2 // refuse before packing; MAX_BLOCKS is the real limit after compression
 
 type Encoded = ReturnType<typeof encode>
@@ -66,6 +68,7 @@ export function Send() {
   const speed = useSpeed()
   const { ms, per } = speed
   const [showing, setShowing] = useState(false)
+  const [size, setSize] = useState(0) // index into SIZES
   const input = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
@@ -80,8 +83,8 @@ export function Send() {
 
   const filePayload = file && packed?.file === file ? packed.payload : null
   const enc = useMemo(
-    () => (file ? filePayload && encode(filePayload, 'f') : text ? encode(new TextEncoder().encode(text), 't') : null),
-    [file, filePayload, text],
+    () => (file ? filePayload && encode(filePayload, 'f', size) : text ? encode(new TextEncoder().encode(text), 't', size) : null),
+    [file, filePayload, text, size],
   )
   const n = enc?.k ?? 0
   const tooBig = n > MAX_BLOCKS
@@ -161,10 +164,17 @@ export function Send() {
                     ? `At the starting speed (${describe(speed)}). Auto then speeds up as far as the receiver's camera keeps up.`
                     : 'If the camera reads every code. Any it misses cost about one extra code each: after one pass the sender shows recovery codes.'}
               </p>
-              {n > 1 && (
+              {(n > 1 || size > 0) && (
                 <div className="mt-3 flex flex-wrap gap-2">
                   <Controls speed={speed} className="border-brand-ink/20" />
+                  <Choice label="QR density" options={DENSITIES} value={size} set={setSize} className="border-brand-ink/20" />
                 </div>
+              )}
+              {size > 0 && (
+                <p className="mt-2 text-[13px]">
+                  {DENSITIES[size].label}: {fmtBytes(SIZES[size].block)} a code, {(SIZES[size].block / SIZES[0].block).toFixed(1)}× Normal, with smaller
+                  squares. Needs a sharp receiver camera, a big bright screen and a steady hand; go back to Normal if the receiver reads few codes.
+                </p>
               )}
               <p className="mt-4 text-[15px]">
                 Checksum <code className="rounded bg-brand-ink/10 px-1.5 py-0.5 font-mono font-semibold">{enc.crc}</code>

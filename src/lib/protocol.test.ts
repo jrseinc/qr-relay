@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import QRCode from 'qrcode'
 import { packFile, unpackFile } from './file.ts'
-import { BLOCK, checksum, encode, FRAME_ECL, fromB45, receive, stamp, toB45, type Done, type Rx } from './protocol.ts'
+import { BLOCK, checksum, SIZES, encode, FRAME_ECL, fromB45, receive, stamp, toB45, type Done, type Rx } from './protocol.ts'
 
 assert.equal(checksum('123456789'), 'cbf43926') // standard CRC32 check value
 const utf8 = (t: string) => new TextEncoder().encode(t)
@@ -99,13 +99,26 @@ for (const bytes of [utf8('{"a":1}\n'.repeat(500)), crypto.getRandomValues(new U
   assert.deepEqual(new Uint8Array(await got.arrayBuffer()), bytes)
 }
 
-// a full code stays at today's density (version 18), with worst-case numbers in the header
-// (a 10,000-block file, shown for hours)
-{
-  const noise = new Uint8Array(9_999 * BLOCK)
+// every size's full code fits its QR version, with worst-case numbers in the header
+// (a 10,000-block file, shown for hours), and round-trips
+for (const [size, { version, block }] of SIZES.entries()) {
+  const noise = new Uint8Array(10_000 * block)
   for (let i = 0, x = 1; i < noise.length; i++) noise[i] = (x = (x * 1103515245 + 12345) >>> 0) >>> 24 // varied bytes, like real data
-  const enc = encode(noise, 'f')
-  assert.equal(QRCode.create(stamp(enc.frame(36 ** 4), 36 ** 5 - 1, 35), { errorCorrectionLevel: FRAME_ECL }).version, 18)
+  const enc = encode(noise, 'f', size)
+  assert.equal(QRCode.create(stamp(enc.frame(36 ** 4), 36 ** 5 - 1, 35), { errorCorrectionLevel: FRAME_ECL }).version, version)
+  const small = encode(noise.subarray(0, 3 * block + 5), 't', size)
+  let rx: Rx | null = null, done: Done | undefined
+  for (let s = 0; !done && s < 20; s++) ({ rx, done } = receive(rx, stamp(small.frame(s), s)))
+  assert.ok(done?.ok && done.data.length === 3 * block + 5, `size ${size} round trip`)
+}
+
+// a one-line text makes a small code, not one padded out to a full block, and still verifies
+{
+  const enc = encode(new TextEncoder().encode('Meet me at the north gate at seven.'), 't')
+  const f = stamp(enc.frame(0), 0)
+  assert.ok(QRCode.create(f, { errorCorrectionLevel: FRAME_ECL }).version <= 5, 'small code')
+  const { done } = receive(null, f)
+  assert.ok(done?.ok && new TextDecoder().decode(done.data) === 'Meet me at the north gate at seven.')
 }
 
 // receive reports each code's display sequence number and code number

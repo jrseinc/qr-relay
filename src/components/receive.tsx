@@ -6,17 +6,11 @@ import { Textarea } from '@/components/ui/textarea'
 import { FilePreview } from '@/components/file-preview'
 import { SenderLink } from '@/components/qr'
 import { unpackFile } from '@/lib/file'
-import { receive, type Done, type Rx } from '@/lib/protocol'
+import type { Done } from '@/lib/protocol'
+import type { In, Out, View as Rx } from '@/lib/scan.worker'
 import { MAX_ASK, messageBytes, modulate, tagOf, TUNE } from '@/lib/sound'
 import { decide, LADDER, tuner, type Tuner } from '@/lib/auto'
 import { cn, fmtDuration } from '@/lib/utils'
-
-// Not in TypeScript's DOM lib yet: https://developer.mozilla.org/docs/Web/API/BarcodeDetector
-declare class BarcodeDetector {
-  constructor(opts: { formats: string[] })
-  static getSupportedFormats(): Promise<string[]>
-  detect(source: CanvasImageSource): Promise<{ rawValue: string }[]>
-}
 
 // Native detector returns every code in the frame, so the sender can show several at once.
 // Chrome and Edge have it; elsewhere qr-scanner reads one code at a time and can't untangle several.
@@ -37,6 +31,8 @@ type Track = {
   missed: Set<number> // blocks shown but not received, oldest first
   asked: Map<number, number> // block -> when we asked for it by sound
 }
+const IN_FLIGHT = 2 // camera frames being read at once in the background; more only queue up in the detector
+const REDRAW_MS = 100 // the squares can number thousands: redraw at most this often, not once per frame
 const RECENT = 100 // the live read rate covers the last this-many codes shown
 const RETRY_MS = 4000 // ask again for a block that still hasn't arrived
 
@@ -110,35 +106,52 @@ export function Receive() {
 
   useEffect(() => {
     if (done || !window.isSecureContext) return
-    const onScan = (data: string) => {
-      const res = receive(rxRef.current, data)
-      if (res.rx && res.rx.id !== rxRef.current?.id) started.current = performance.now()
-      if (res.rx && res.rx.id !== track.current?.id && res.seq !== undefined)
-        track.current = { id: res.rx.id, seen: new Set(), lo: res.seq, hi: res.seq, cursor: null, start: null, missed: new Set(), asked: new Map() }
-      if (res.rx && track.current && res.seq !== undefined && res.sym !== undefined) {
-        note(track.current, res.rx, res.seq, res.sym)
-        setStats(rates(track.current, res.rx))
-        if (res.mode) {
+    // Results arrive per camera frame; the screen state is gathered here and drawn every REDRAW_MS.
+    const next: { rx?: Rx | null; stats?: ReturnType<typeof rates>; autoView?: NonNullable<typeof autoView>; left?: number } = {}
+    let redraw = 0
+    const flush = () => {
+      redraw = 0
+      if (next.rx !== undefined) setRx(next.rx)
+      if (next.stats) setStats(next.stats)
+      if (next.autoView) setAutoView(next.autoView)
+      if (next.left !== undefined) setLeft(next.left)
+      for (const key of Object.keys(next)) delete next[key as keyof typeof next]
+    }
+    const onResult = ({ events, view, done }: Extract<Out, { events: unknown }>) => {
+      if (view && view.id !== rxRef.current?.id) started.current = performance.now()
+      for (const e of view ? events : []) {
+        if (view!.id !== track.current?.id)
+          track.current = { id: view!.id, seen: new Set(), lo: e.seq, hi: e.seq, cursor: null, start: null, missed: new Set(), asked: new Map() }
+        note(track.current, view!, e.seq, e.sym)
+        if (e.mode) {
           // The sender is on Auto, showing level mode - 1.
           const a = auto.current, now = performance.now()
-          noteAuto(a, track.current, res.mode - 1, res.seq, now)
+          noteAuto(a, track.current, e.mode - 1, e.seq, now)
           const w = a.win!
           let read = 0
           for (let s = w.lo; s <= w.hi; s++) if (track.current.seen.has(s)) read++
-          setAutoView({ level: w.level, target: a.target, readPerS: now - w.t0 > 500 ? (read * 1000) / (now - w.t0) : 0 })
+          next.autoView = { level: w.level, target: a.target, readPerS: now - w.t0 > 500 ? (read * 1000) / (now - w.t0) : 0 }
         }
       }
-      if (res.rx && res.changed) {
+      if (view && track.current) next.stats = rates(track.current, view)
+      if (view && events.some((e) => e.changed)) {
         // Time left from the rate new codes have arrived; about k codes (plus a few percent) finish the job.
-        const codes = res.rx.syms.size
-        setLeft(codes > 1 ? (Math.max(0, res.rx.k * 1.03 - codes) * (performance.now() - started.current)) / codes : 0)
+        next.left = view.syms > 1 ? (Math.max(0, view.k * 1.03 - view.syms) * (performance.now() - started.current)) / view.syms : 0
       }
-      // The decoder updates in place; a shallow copy tells React to redraw.
-      if (res.rx !== rxRef.current || res.changed) setRx(res.rx && { ...res.rx })
-      rxRef.current = res.rx
-      if (res.done) setDone(res.done)
+      if (view !== undefined) {
+        next.rx = view
+        rxRef.current = view
+      }
+      if (done) {
+        flush()
+        setDone(done)
+      } else if (!redraw) redraw = window.setTimeout(flush, REDRAW_MS)
     }
     let live = true
+    const worker = new Worker(new URL('../lib/scan.worker.ts', import.meta.url), { type: 'module' })
+    const native = new Promise<boolean>((res) => {
+      worker.onmessage = ({ data }: MessageEvent<Out>) => ('native' in data ? res(data.native) : live && onResult(data))
+    })
     let stream: MediaStream | undefined
     let engine: ReturnType<typeof QrScanner.createQrEngine> | undefined
     ;(async () => {
@@ -150,15 +163,32 @@ export function Receive() {
       if (!live) return stream.getTracks().forEach((t) => t.stop())
       const v = video.current!
       const { width, height, frameRate } = stream.getVideoTracks()[0].getSettings()
-      setCam(`Camera: ${width}×${height} at ${Math.round(frameRate ?? 0)} fps`)
+      setCam(`Camera: ${width}×${height} at ${Math.round(frameRate ?? 0)} fps${(await native) ? `, reading ${IN_FLIGHT} frames at once in the background` : ''}`)
       v.srcObject = stream
       await v.play()
-      const native = await nativeDetector()
-      if (!native) engine = QrScanner.createQrEngine()
+      const nextFrame = () => new Promise((r) => ('requestVideoFrameCallback' in v ? v.requestVideoFrameCallback(r) : requestAnimationFrame(r)))
+      if (await native) {
+        // Background reading: hand over each new camera frame, up to IN_FLIGHT at once; skip frames while all are busy.
+        let busy = 0
+        worker.addEventListener('message', ({ data }: MessageEvent<Out>) => 'frame' in data && data.frame && busy--)
+        while (live) {
+          await nextFrame()
+          if (busy >= IN_FLIGHT) continue
+          busy++
+          createImageBitmap(v).then(
+            (frame) => (live ? worker.postMessage({ frame } satisfies In, [frame]) : frame.close()),
+            () => busy--,
+          )
+        }
+        return
+      }
+      // No detector in the worker: read here (native in the page, else qr-scanner), decode in the worker.
+      const page = await nativeDetector()
+      if (!page) engine = QrScanner.createQrEngine()
       const work = document.createElement('canvas')
       while (live) {
-        const codes = native
-          ? (await native.detect(v).catch(() => [])).map((c) => c.rawValue)
+        const codes = page
+          ? (await page.detect(v).catch(() => [])).map((c) => c.rawValue)
           : await QrScanner.scanImage(v, {
               qrEngine: engine,
               canvas: work,
@@ -167,13 +197,15 @@ export function Receive() {
               scanRegion: { x: 0, y: 0, width: v.videoWidth, height: v.videoHeight, downScaledWidth: v.videoWidth, downScaledHeight: v.videoHeight },
             }).then((r) => [r.data], () => [])
         if (!live) break
-        codes.forEach(onScan)
+        if (codes.length) worker.postMessage({ codes } satisfies In)
         // Wait for the camera's next frame, not the screen's: no time spent rescanning a frame already read.
-        await new Promise((r) => ('requestVideoFrameCallback' in v ? v.requestVideoFrameCallback(r) : requestAnimationFrame(r)))
+        await nextFrame()
       }
     })().catch((e) => live && setError(`Couldn't start the camera: ${e}`))
     return () => {
       live = false
+      clearTimeout(redraw)
+      worker.terminate()
       stream?.getTracks().forEach((t) => t.stop())
       engine?.then((e) => e instanceof Worker && e.terminate())
     }
@@ -276,7 +308,7 @@ export function Receive() {
               )}
               {rx && (
                 <div className="mt-4 grid grid-cols-[repeat(auto-fill,minmax(14px,1fr))] gap-1" aria-hidden>
-                  {rx.blocks.map((b, i) => (
+                  {Array.from(rx.blocks, (b, i) => (
                     <div
                       key={i}
                       className={cn(

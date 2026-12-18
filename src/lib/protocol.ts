@@ -6,17 +6,25 @@
 // The receiver solves blocks as codes arrive ("peeling"), so any codes will do: a missed code costs about
 // one more code, not a wait for the loop to come round.
 //
-// Frame: QRR4|<mode>|<seq>|<id>|<sym>|<payload length>|<crc32 of payload>|<kind t=text f=file>|<base45 block>
+// Frame: QRR5|<mode>|<seq>|<id>|<sym>|<payload length>|<crc32 of payload>|<kind t=text f=file>|<size>|<base45 block>
 // mode is 0 when speed is set by hand, or 1 + the auto-speed level the sender is showing (see auto.ts).
 // seq (base 36) counts every code the sender displays, for the receiver's read-rate stats; sym is base 36 too.
-const HEAD = /^QRR4\|([0-9a-z])\|([0-9a-z]+)\|([a-z0-9]+)\|([0-9a-z]+)\|(\d+)\|([0-9a-f]{8})\|([tf])\|/
-// Blocks are sent as base45, which QR stores in its compact alphanumeric mode: 652 bytes make 978
-// characters, which with a worst-case header is a version 18 code at error correction L. (The test checks
-// a full frame stays at 18.) A multiple of 4, so elimination can XOR it as 32-bit words.
-export const BLOCK = 652
+// size picks the block size from SIZES, fixed for the whole transfer.
+const HEAD = /^QRR5\|([0-9a-z])\|([0-9a-z]+)\|([a-z0-9]+)\|([0-9a-z]+)\|(\d+)\|([0-9a-f]{8})\|([tf])\|([0-9])\|/
+// Blocks are sent as base45, which QR stores in its compact alphanumeric mode. Each size is the largest
+// block that, with a worst-case header, still fits its QR version at error correction L (the test checks
+// every one). Denser codes carry more per code but need a sharper camera. Multiples of 4, so elimination
+// can XOR them as 32-bit words.
+export const SIZES = [
+  { version: 18, block: 648 },
+  { version: 25, block: 1188 },
+  { version: 32, block: 1844 },
+  { version: 40, block: 2816 },
+]
+export const BLOCK = SIZES[0].block
 // Frames are shown on a screen, a clean signal, so low error correction buys about 30% more data per code.
 export const FRAME_ECL = 'L'
-export const MAX_BLOCKS = 10_000 // ~6.5 MB
+export const MAX_BLOCKS = 10_000 // ~6.5 MB at the smallest size
 export type Kind = 't' | 'f'
 type Bytes = Uint8Array<ArrayBuffer>
 
@@ -54,7 +62,11 @@ export function fromB45(s: string): Bytes {
   return Uint8Array.from(out)
 }
 
-const blocksFor = (len: number) => Math.max(1, Math.ceil(len / BLOCK))
+export const blocksFor = (len: number, block = BLOCK) => Math.max(1, Math.ceil(len / block))
+// Block size for a transfer. When it all fits in one code, the block shrinks to the data (to a multiple of 4),
+// so a short line of text makes a small code instead of one padded out to a full dense block.
+const blockFor = (len: number, size: number) =>
+  blocksFor(len, SIZES[size].block) === 1 ? Math.max(4, Math.ceil(len / 4) * 4) : SIZES[size].block
 
 // ponytail: elimination is O(u^3) in the u unsolved blocks, so it only runs below this cap (tens of ms);
 // above it, peeling alone shrinks u until elimination can take over. Raising it helps very large, very
@@ -119,10 +131,11 @@ const xorInto = (a: Uint8Array, b: Uint8Array) => {
   for (let i = 0; i < a.length; i++) a[i] ^= b[i]
 }
 
-export function encode(data: Uint8Array, kind: Kind = 't') {
+export function encode(data: Uint8Array, kind: Kind = 't', size = 0) {
+  const BLOCK = blockFor(data.length, size)
   const id = Math.random().toString(36).slice(2, 6)
   const crc = checksum(data)
-  const k = blocksFor(data.length)
+  const k = blocksFor(data.length, BLOCK)
   const padded = new Uint8Array(k * BLOCK)
   padded.set(data)
   const block = (i: number) => padded.subarray(i * BLOCK, (i + 1) * BLOCK)
@@ -135,12 +148,12 @@ export function encode(data: Uint8Array, kind: Kind = 't') {
     frame(sym: number) {
       const out = new Uint8Array(BLOCK)
       for (const b of neighbours(sym, k)) xorInto(out, block(b))
-      return `${id}|${sym.toString(36)}|${data.length}|${crc}|${kind}|${toB45(out)}`
+      return `${id}|${sym.toString(36)}|${data.length}|${crc}|${kind}|${size}|${toB45(out)}`
     },
   }
 }
 
-export const stamp = (body: string, seq: number, mode = 0) => `QRR4|${mode.toString(36)}|${seq.toString(36)}|${body}`
+export const stamp = (body: string, seq: number, mode = 0) => `QRR5|${mode.toString(36)}|${seq.toString(36)}|${body}`
 
 type Pending = { nbrs: Set<number>; data: Uint8Array }
 export type Rx = {
@@ -149,6 +162,7 @@ export type Rx = {
   len: number
   crc: string
   k: number
+  block: number // bytes per block
   blocks: (Uint8Array | undefined)[]
   got: number // blocks solved
   syms: Set<number> // codes taken in
@@ -221,7 +235,7 @@ function eliminate(rx: Rx) {
       const c = col.get(b)!
       bits[c >>> 5] |= 1 << (c & 31)
     }
-    return { bits, data: new Uint32Array(p.data.slice().buffer) } // BLOCK is a multiple of 4
+    return { bits, data: new Uint32Array(p.data.slice().buffer) } // blocks are multiples of 4 bytes
   })
   const pivot: number[] = []
   let r = 0
@@ -256,20 +270,21 @@ export function receive(rx: Rx | null, raw: string): Got {
   const m = HEAD.exec(raw)
   // A plain QR code from anywhere: take its text as it is.
   if (!m) return { rx: null, done: { data: new TextEncoder().encode(raw), crc: null, ok: true, kind: 't' } }
-  const [head, md, s, id, sy, n, crc, kind] = m as unknown as [string, string, string, string, string, string, string, Kind]
-  const mode = parseInt(md, 36), seq = parseInt(s, 36), sym = parseInt(sy, 36), len = Number(n), k = blocksFor(len)
+  const [head, md, s, id, sy, n, crc, kind, sz] = m as unknown as [string, string, string, string, string, string, string, Kind, string]
+  const len = Number(n), block = SIZES[Number(sz)] && blockFor(len, Number(sz))
+  const mode = parseInt(md, 36), seq = parseInt(s, 36), sym = parseInt(sy, 36), k = blocksFor(len, block)
   let data: Uint8Array
   try {
     data = fromB45(raw.slice(head.length))
   } catch {
     return { rx }
   }
-  if (data.length !== BLOCK || k > MAX_BLOCKS) return { rx } // malformed frame, ignore
-  const cur: Rx = rx?.id === id ? rx : { id, kind, len, crc, k, blocks: Array(k).fill(undefined), got: 0, syms: new Set(), waiting: new Map(), pending: [], tried: 0 }
+  if (!block || data.length !== block || k > MAX_BLOCKS) return { rx } // malformed frame, ignore
+  const cur: Rx = rx?.id === id ? rx : { id, kind, len, crc, k, block, blocks: Array(k).fill(undefined), got: 0, syms: new Set(), waiting: new Map(), pending: [], tried: 0 }
   const changed = absorb(cur, sym, data)
   if (cur.got < k) return { rx: cur, changed, seq, sym, mode }
-  const all = new Uint8Array(k * BLOCK)
-  cur.blocks.forEach((b, i) => all.set(b!, i * BLOCK))
+  const all = new Uint8Array(k * block)
+  cur.blocks.forEach((b, i) => all.set(b!, i * block))
   const out = all.slice(0, len)
   return { rx: null, done: { data: out, crc, ok: checksum(out) === crc, kind }, changed, seq, sym, mode }
 }
