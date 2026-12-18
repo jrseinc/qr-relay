@@ -264,7 +264,7 @@ function Display(props: {
         <div className="flex w-full flex-col gap-3">
           <div className="flex items-center justify-between gap-3 text-[15px]">
             <span className="font-semibold">
-              {recovery ? `${recovery.toLocaleString()} recovery code${recovery > 1 ? 's' : ''} sent` : `Code ${at.toLocaleString()} of ${n.toLocaleString()}`}
+              {recovery ? `${recovery.toLocaleString()} recovery code${recovery > 1 ? 's' : ''} sent` : `${Math.floor((at * 100) / n)}% shown`}
             </span>
             <span className="text-muted-foreground">One pass takes about {fmtDuration(Math.ceil(n / k) * ms)}</span>
           </div>

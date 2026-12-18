@@ -33,6 +33,7 @@ type Track = {
   lo: number
   hi: number
   cursor: number | null // block the plain pass last showed
+  start: number | null // first block of the pass the camera saw; earlier ones were shown before scanning began
   missed: Set<number> // blocks shown but not received, oldest first
   asked: Map<number, number> // block -> when we asked for it by sound
 }
@@ -46,8 +47,10 @@ function note(t: Track, rx: Rx, seq: number, sym: number) {
   t.hi = Math.max(t.hi, seq)
   if (t.asked.delete(sym)) return // a replay we asked for: says nothing about where the pass is
   // Codes 0..k-1 are the plain pass, shown in order; anything after is a recovery code, so the pass is over.
-  const upTo = sym < rx.k ? sym : rx.k
-  for (let b = Math.max(0, (t.cursor ?? (sym < rx.k ? sym : 0) - 1) + 1); b < upTo; b++) if (!rx.blocks[b]) t.missed.add(b)
+  // Scanning can start anywhere, even after the pass (a recovery code): nothing before that point counts as missed.
+  const upTo = Math.min(sym, rx.k)
+  t.start ??= upTo
+  for (let b = t.cursor === null ? upTo : t.cursor + 1; b < upTo; b++) if (!rx.blocks[b]) t.missed.add(b)
   t.cursor = Math.max(t.cursor ?? -1, Math.min(sym, rx.k - 1))
 }
 
@@ -55,7 +58,10 @@ function rates(t: Track, rx: Rx) {
   for (const b of t.missed) if (rx.blocks[b]) t.missed.delete(b) // solved since, directly or by recovery codes
   let recent = 0
   for (let s = Math.max(t.lo, t.hi - RECENT + 1); s <= t.hi; s++) if (t.seen.has(s)) recent++
-  return { shown: t.hi - t.lo + 1, read: t.seen.size, recentShown: Math.min(RECENT, t.hi - t.lo + 1), recent, missed: new Set(t.missed) }
+  return {
+    shown: t.hi - t.lo + 1, read: t.seen.size, recentShown: Math.min(RECENT, t.hi - t.lo + 1), recent,
+    missed: new Set(t.missed), start: t.start ?? 0, cursor: t.cursor ?? -1,
+  }
 }
 
 // Auto speed, receiver side: measure each level the sender reports, and pick the next one.
@@ -108,7 +114,7 @@ export function Receive() {
       const res = receive(rxRef.current, data)
       if (res.rx && res.rx.id !== rxRef.current?.id) started.current = performance.now()
       if (res.rx && res.rx.id !== track.current?.id && res.seq !== undefined)
-        track.current = { id: res.rx.id, seen: new Set(), lo: res.seq, hi: res.seq, cursor: null, missed: new Set(), asked: new Map() }
+        track.current = { id: res.rx.id, seen: new Set(), lo: res.seq, hi: res.seq, cursor: null, start: null, missed: new Set(), asked: new Map() }
       if (res.rx && track.current && res.seq !== undefined && res.sym !== undefined) {
         note(track.current, res.rx, res.seq, res.sym)
         setStats(rates(track.current, res.rx))
@@ -250,7 +256,7 @@ export function Receive() {
             </div>
             <div className="rounded-3xl bg-muted p-5">
               <p className="text-xl leading-tight font-extrabold">
-                {rx ? `Received ${got.toLocaleString()} of ${rx.k.toLocaleString()} parts` : 'Waiting for a QR code'}
+                {rx ? `Received ${Math.floor((got * 100) / rx.k)}%` : 'Waiting for a QR code'}
               </p>
               <p className="mt-1 text-[15px] text-muted-foreground">
                 {rx
@@ -275,7 +281,12 @@ export function Receive() {
                       key={i}
                       className={cn(
                         'aspect-square rounded-[3px]',
-                        b ? 'bg-brand' : stats?.missed.has(i) ? 'bg-destructive/60' : 'bg-border',
+                        b ? GREEN
+                          : !stats ? QUEUED
+                          : stats.missed.has(i) ? RED
+                          : i < stats.start ? BEFORE
+                          : i > stats.cursor ? QUEUED
+                          : 'bg-border',
                         asking.includes(i) && 'animate-pulse',
                       )}
                     />
@@ -284,9 +295,10 @@ export function Receive() {
               )}
               {rx && (
                 <p className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[13px] text-muted-foreground">
-                  <span><span className="mr-1 inline-block size-2.5 rounded-[2px] bg-brand" />Received</span>
-                  <span><span className="mr-1 inline-block size-2.5 rounded-[2px] bg-destructive/60" />Missed, recovery codes will fill it</span>
-                  <span><span className="mr-1 inline-block size-2.5 rounded-[2px] bg-border" />Not shown yet</span>
+                  {([[GREEN, 'Received'], [RED, 'Missed while scanning'], [BEFORE, 'Shown before scanning began'], [QUEUED, 'Coming up']] as const).map(([c, t]) => (
+                    <span key={t}><span className={cn('mr-1 inline-block size-2.5 rounded-[2px] align-[-1px]', c)} />{t}</span>
+                  ))}
+                  <span>Recovery codes fill red and striped ones.</span>
                 </p>
               )}
               <div className="mt-4 flex flex-col gap-1">
@@ -309,6 +321,11 @@ export function Receive() {
     </div>
   )
 }
+
+const GREEN = 'bg-emerald-500'
+const RED = 'bg-red-500'
+const BEFORE = 'bg-[repeating-linear-gradient(135deg,color-mix(in_oklab,var(--color-muted-foreground)_55%,transparent)_0_2px,transparent_2px_5px)]'
+const QUEUED = 'bg-amber-300'
 
 const describe = ({ per, ms }: { per: number; ms: number }) => `${per} code${per > 1 ? 's' : ''} every ${ms} ms`
 
