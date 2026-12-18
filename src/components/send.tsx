@@ -10,9 +10,15 @@ import { cn, fmtBytes, fmtDuration } from '@/lib/utils'
 
 // Frame interval knob: slower suits weak laptop webcams, faster suits good ones.
 const SPEEDS = [
-  { label: 'Slow', ms: 600 },
-  { label: 'Normal', ms: 300 },
-  { label: 'Fast', ms: 150 },
+  { label: 'Slow', value: 600 },
+  { label: 'Normal', value: 300 },
+  { label: 'Fast', value: 150 },
+]
+// Codes shown at once: more is faster but each code is smaller, so it needs a sharper camera held closer.
+const GRIDS = [
+  { label: '1 code', value: 1 },
+  { label: '2', value: 2 },
+  { label: '4', value: 4 },
 ]
 const MAX_FILE = 20 * 1024 ** 2 // refuse before packing; MAX_FRAMES is the real limit after compression
 
@@ -24,6 +30,7 @@ export function Send() {
   const [packed, setPacked] = useState<{ file: File; payload: string } | null>(null)
   const [error, setError] = useState('')
   const [ms, setMs] = useState(300)
+  const [per, setPer] = useState(1)
   const [showing, setShowing] = useState(false)
   const input = useRef<HTMLInputElement>(null)
 
@@ -41,6 +48,7 @@ export function Send() {
   const enc = useMemo(() => (payload ? encode(payload, file ? 'f' : 't') : null), [payload, file])
   const n = enc?.frames.length ?? 0
   const tooBig = n > MAX_FRAMES
+  const loop = Math.ceil(n / per) * ms
 
   const clear = () => { setText(''); setFile(null); setPacked(null); setError('') }
   const pick = (f?: File) => {
@@ -51,7 +59,7 @@ export function Send() {
   }
 
   if (showing && enc && !tooBig)
-    return <Display enc={enc} name={file?.name} ms={ms} setMs={setMs} onBack={() => setShowing(false)} onDone={() => { clear(); setShowing(false) }} />
+    return <Display enc={enc} name={file?.name} ms={ms} setMs={setMs} per={per} setPer={setPer} onBack={() => setShowing(false)} onDone={() => { clear(); setShowing(false) }} />
 
   return (
     <div className="grid gap-4 md:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
@@ -107,12 +115,17 @@ export function Send() {
           {enc && !tooBig && (
             <>
               <p className="mt-4 flex items-center gap-2 text-xl font-bold">
-                <Clock className="size-5" /> {n === 1 ? 'Instant' : `About ${fmtDuration(n * ms)}`}
+                <Clock className="size-5" /> {n === 1 ? 'Instant' : `About ${fmtDuration(loop)}`}
               </p>
               <p className="mt-1 text-[15px]">
                 {n === 1 ? 'One code, read in a blink.' : 'One full loop at this speed. Codes the camera misses come round again, which adds time.'}
               </p>
-              {n > 1 && <Speed ms={ms} setMs={setMs} className="mt-3 border-brand-ink/20" />}
+              {n > 1 && (
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <Choice label="Speed" options={SPEEDS} value={ms} set={setMs} className="border-brand-ink/20" />
+                  <Choice label="Codes on screen" options={GRIDS} value={per} set={setPer} className="border-brand-ink/20" />
+                </div>
+              )}
               <p className="mt-4 text-[15px]">
                 Checksum <code className="rounded bg-brand-ink/10 px-1.5 py-0.5 font-mono font-semibold">{enc.crc}</code>
               </p>
@@ -131,17 +144,19 @@ export function Send() {
   )
 }
 
-function Speed({ ms, setMs, className }: { ms: number; setMs: (ms: number) => void; className?: string }) {
+type Opt = { label: string; value: number }
+function Choice(props: { label: string; options: Opt[]; value: number; set: (v: number) => void; className?: string }) {
+  const { label, options, value, set, className } = props
   return (
-    <div role="group" aria-label="Speed" className={cn('flex w-fit rounded-lg border p-0.5', className)}>
-      {SPEEDS.map((s) => (
+    <div role="group" aria-label={label} className={cn('flex w-fit rounded-lg border p-0.5', className)}>
+      {options.map((s) => (
         <button
-          key={s.ms}
-          onClick={() => setMs(s.ms)}
-          aria-pressed={ms === s.ms}
+          key={s.value}
+          onClick={() => set(s.value)}
+          aria-pressed={value === s.value}
           className={cn(
             'h-10 rounded-md px-3 text-[15px] font-medium outline-none focus-visible:ring-3 focus-visible:ring-ring/50',
-            ms === s.ms ? 'bg-foreground text-background' : 'opacity-70 hover:opacity-100',
+            value === s.value ? 'bg-foreground text-background' : 'opacity-70 hover:opacity-100',
           )}
         >
           {s.label}
@@ -151,39 +166,52 @@ function Speed({ ms, setMs, className }: { ms: number; setMs: (ms: number) => vo
   )
 }
 
-function Display(props: { enc: Encoded; name?: string; ms: number; setMs: (ms: number) => void; onBack: () => void; onDone: () => void }) {
-  const { enc, name, ms, setMs, onBack, onDone } = props
+function Display(props: {
+  enc: Encoded; name?: string; ms: number; setMs: (ms: number) => void; per: number; setPer: (n: number) => void
+  onBack: () => void; onDone: () => void
+}) {
+  const { enc, name, ms, setMs, per, setPer, onBack, onDone } = props
   const n = enc.frames.length
+  const k = Math.min(per, n)
   const [i, setI] = useState(0)
   const [playing, setPlaying] = useState(true)
 
   useEffect(() => {
-    if (n < 2 || !playing) return
-    const t = setInterval(() => setI((x) => (x + 1) % n), ms)
+    if (n <= k || !playing) return
+    const t = setInterval(() => setI((x) => (x + k) % n), ms)
     return () => clearInterval(t)
-  }, [n, ms, playing])
+  }, [n, k, ms, playing])
 
   return (
     <div className="mx-auto flex w-full max-w-xl flex-col items-center gap-5">
       {name && <p className="w-full truncate text-[15px] font-semibold">Sending {name}</p>}
-      <div className="w-full max-w-[min(100%,68vh)] rounded-3xl bg-white p-2 shadow-[0_20px_60px_-20px_rgb(0_168_107/0.5)] ring-8 ring-brand">
-        <Qr text={enc.frames[i]} label={n > 1 ? `QR code, frame ${i + 1} of ${n}` : 'QR code to scan'} />
+      <div
+        className={cn(
+          'grid w-full gap-3 rounded-3xl bg-white p-2 shadow-[0_20px_60px_-20px_rgb(0_168_107/0.5)] ring-8 ring-brand',
+          k === 2 ? 'max-w-[min(100%,34vh)]' : 'max-w-[min(100%,68vh)]',
+          k === 4 && 'grid-cols-2',
+        )}
+      >
+        {Array.from({ length: k }, (_, j) => (i + j) % n).map((f) => (
+          <Qr key={f} text={enc.frames[f]} label={n > 1 ? `QR code, frame ${f + 1} of ${n}` : 'QR code to scan'} />
+        ))}
       </div>
 
       {n > 1 && (
         <div className="flex w-full flex-col gap-3">
           <div className="flex items-center justify-between gap-3 text-[15px]">
-            <span className="font-semibold">Frame {(i + 1).toLocaleString()} of {n.toLocaleString()}</span>
-            <span className="text-muted-foreground">One loop takes about {fmtDuration(n * ms)}</span>
+            <span className="font-semibold">Frame {Math.min(i + k, n).toLocaleString()} of {n.toLocaleString()}</span>
+            <span className="text-muted-foreground">One loop takes about {fmtDuration(Math.ceil(n / k) * ms)}</span>
           </div>
           <div className="h-2 overflow-hidden rounded-full bg-muted">
-            <div className="h-full rounded-full bg-brand" style={{ width: `${((i + 1) / n) * 100}%` }} />
+            <div className="h-full rounded-full bg-brand" style={{ width: `${(Math.min(i + k, n) / n) * 100}%` }} />
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="outline" className="h-11 w-11" aria-label={playing ? 'Pause' : 'Play'} onClick={() => setPlaying(!playing)}>
               {playing ? <Pause /> : <Play />}
             </Button>
-            <Speed ms={ms} setMs={setMs} />
+            <Choice label="Speed" options={SPEEDS} value={ms} set={setMs} />
+            <Choice label="Codes on screen" options={GRIDS} value={per} set={setPer} />
           </div>
         </div>
       )}
@@ -191,6 +219,7 @@ function Display(props: { enc: Encoded; name?: string; ms: number; setMs: (ms: n
       <p className="w-full rounded-2xl bg-muted p-4 text-[15px]">
         Checksum <code className="font-mono font-semibold">{enc.crc}</code>. The receiver shows the same code once everything has arrived intact.
         Turn your brightness up and hold the phone about 20–30 cm from the camera.
+        {k > 1 && ' Several codes at once need Chrome or Edge on the receiving laptop.'}
       </p>
 
       <div className="flex w-full flex-wrap gap-2">

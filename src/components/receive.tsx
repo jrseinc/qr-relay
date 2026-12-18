@@ -9,6 +9,20 @@ import { unpackFile } from '@/lib/file'
 import { receive, type Done, type Rx } from '@/lib/protocol'
 import { cn, fmtDuration } from '@/lib/utils'
 
+// Not in TypeScript's DOM lib yet: https://developer.mozilla.org/docs/Web/API/BarcodeDetector
+declare class BarcodeDetector {
+  constructor(opts: { formats: string[] })
+  static getSupportedFormats(): Promise<string[]>
+  detect(source: CanvasImageSource): Promise<{ rawValue: string }[]>
+}
+
+// Native detector returns every code in the frame, so the sender can show several at once.
+// Chrome and Edge have it; elsewhere qr-scanner reads one code at a time and can't untangle several.
+async function nativeDetector() {
+  if (!('BarcodeDetector' in window)) return null
+  return (await BarcodeDetector.getSupportedFormats()).includes('qr_code') ? new BarcodeDetector({ formats: ['qr_code'] }) : null
+}
+
 export function Receive() {
   const video = useRef<HTMLVideoElement>(null)
   const rxRef = useRef<Rx | null>(null)
@@ -23,32 +37,52 @@ export function Receive() {
 
   useEffect(() => {
     if (done || !window.isSecureContext) return
-    const scanner = new QrScanner(
-      video.current!,
-      ({ data }) => {
-        const res = receive(rxRef.current, data)
-        if (res.rx && res.rx.id !== rxRef.current?.id) started.current = performance.now()
-        if (res.rx && res.rx !== rxRef.current) {
-          // Time left from the rate new codes have arrived so far; optimistic near the end, when the last gaps wait for the loop.
-          const got = res.rx.parts.filter((p) => p !== undefined).length
-          setLeft(got > 1 ? ((res.rx.total - got) * (performance.now() - started.current)) / got : 0)
-        }
-        if (res.rx !== rxRef.current) setRx((rxRef.current = res.rx))
-        if (res.done) setDone(res.done)
-      },
-      {
-        returnDetailedScanResult: true,
-        preferredCamera: 'environment',
-        maxScansPerSecond: 20,
-        // Scan the whole frame at full resolution: dense codes don't survive the default 400px downscale.
-        calculateScanRegion: (v) => ({
-          x: 0, y: 0, width: v.videoWidth, height: v.videoHeight,
-          downScaledWidth: v.videoWidth, downScaledHeight: v.videoHeight,
-        }),
-      },
-    )
-    scanner.start().catch((e) => setError(`Couldn't start the camera: ${e}`))
-    return () => scanner.destroy()
+    const onScan = (data: string) => {
+      const res = receive(rxRef.current, data)
+      if (res.rx && res.rx.id !== rxRef.current?.id) started.current = performance.now()
+      if (res.rx && res.rx !== rxRef.current) {
+        // Time left from the rate new codes have arrived so far; optimistic near the end, when the last gaps wait for the loop.
+        const got = res.rx.parts.filter((p) => p !== undefined).length
+        setLeft(got > 1 ? ((res.rx.total - got) * (performance.now() - started.current)) / got : 0)
+      }
+      if (res.rx !== rxRef.current) setRx((rxRef.current = res.rx))
+      if (res.done) setDone(res.done)
+    }
+    let live = true
+    let stream: MediaStream | undefined
+    let engine: ReturnType<typeof QrScanner.createQrEngine> | undefined
+    ;(async () => {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } },
+      })
+      if (!live) return stream.getTracks().forEach((t) => t.stop())
+      const v = video.current!
+      v.srcObject = stream
+      await v.play()
+      const native = await nativeDetector()
+      if (!native) engine = QrScanner.createQrEngine()
+      const work = document.createElement('canvas')
+      while (live) {
+        const codes = native
+          ? (await native.detect(v).catch(() => [])).map((c) => c.rawValue)
+          : await QrScanner.scanImage(v, {
+              qrEngine: engine,
+              canvas: work,
+              returnDetailedScanResult: true,
+              // Whole frame at full resolution: dense codes don't survive the default 400px downscale.
+              scanRegion: { x: 0, y: 0, width: v.videoWidth, height: v.videoHeight, downScaledWidth: v.videoWidth, downScaledHeight: v.videoHeight },
+            }).then((r) => [r.data], () => [])
+        if (!live) break
+        codes.forEach(onScan)
+        await new Promise(requestAnimationFrame)
+      }
+    })().catch((e) => live && setError(`Couldn't start the camera: ${e}`))
+    return () => {
+      live = false
+      stream?.getTracks().forEach((t) => t.stop())
+      engine?.then((e) => e instanceof Worker && e.terminate())
+    }
   }, [done])
 
   const reset = () => {
