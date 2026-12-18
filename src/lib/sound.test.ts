@@ -1,6 +1,6 @@
 // Run: npm test. The modem end to end in software: noise, loud audible sound, two sample rates, ragged chunks.
 import assert from 'node:assert/strict'
-import { Listener, messageBytes, modulate, tagOf } from './sound.ts'
+import { Listener, messageBytes, modulate, tagOf, TUNE, tuneOf } from './sound.ts'
 
 let seed = 1
 const rand = () => ((seed = (seed * 16807) % 2147483647) / 2147483647) * 2 - 1
@@ -45,5 +45,13 @@ for (let f = 100; f < 24_000; f += 100) {
   if (f < 16_000) audible += e
 }
 assert.ok(audible / total < 0.001, `audible share ${(audible / total).toExponential(1)}`)
+
+// the auto-speed command survives the trip and is told apart from replay requests
+{
+  const r = 48_000
+  const [m] = new Listener(r).push(Float32Array.from([...modulate(messageBytes(9, [TUNE | 6]), r), ...new Float32Array(r / 10)]))
+  assert.equal(tuneOf(m.indices), TUNE | 6)
+  assert.equal(tuneOf([3, 40]), undefined)
+}
 
 console.log('sound ok')

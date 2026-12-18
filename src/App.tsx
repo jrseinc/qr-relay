@@ -1,13 +1,13 @@
 import { useEffect, useState } from 'react'
-import { ArrowRight, Camera, Smartphone } from 'lucide-react'
-import { PhoneLink } from '@/components/qr'
+import { ArrowRight, Camera, QrCode } from 'lucide-react'
+import { SenderLink } from '@/components/qr'
 import { Receive } from '@/components/receive'
 import { Send } from '@/components/send'
 import { cn } from '@/lib/utils'
 
 const STEPS = [
-  'Open Receive on the laptop.',
-  'Scan the pink code with your phone to open Send.',
+  'Open Receive on the receiver.',
+  'Scan the pink code with the sender to open Send.',
   'Type or paste, tap Show QR code, hold it to the camera.',
 ]
 
@@ -58,7 +58,7 @@ function Home() {
     <div className="flex flex-col gap-6">
       <div className="max-w-3xl">
         <h1 className="text-[clamp(2rem,5vw,3.25rem)] leading-[1.05] font-extrabold tracking-tight">
-          Phone to laptop by camera. No server in between.
+          Sender to receiver by camera. No server in between.
         </h1>
         <p className="mt-3 max-w-[60ch] text-[17px] text-muted-foreground">
           Send a password, a link or a file as QR codes. Short text fits in one code; longer text plays as a loop, checked end to end with a checksum.
@@ -66,9 +66,9 @@ function Home() {
       </div>
 
       <div className="grid gap-3 md:grid-cols-3">
-        <Role href="#send" icon={<Smartphone className="size-8" />} title="Send" body="This device shows the QR codes. Pick this on your phone." className="bg-brand text-brand-ink" />
-        <Role href="#receive" icon={<Camera className="size-8" />} title="Receive" body="This device scans with its camera. Pick this on your laptop." className="bg-foreground text-background" />
-        <PhoneLink />
+        <Role href="#send" icon={<QrCode className="size-8" />} title="Send" body="This device shows the QR codes. Pick this on the sender." className="bg-brand text-brand-ink" />
+        <Role href="#receive" icon={<Camera className="size-8" />} title="Receive" body="This device scans with its camera. Pick this on the receiver." className="bg-foreground text-background" />
+        <SenderLink />
       </div>
 
       <ol className="grid gap-3 sm:grid-cols-3">

@@ -4,10 +4,11 @@ import QrScanner from 'qr-scanner'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { FilePreview } from '@/components/file-preview'
-import { PhoneLink } from '@/components/qr'
+import { SenderLink } from '@/components/qr'
 import { unpackFile } from '@/lib/file'
 import { receive, type Done, type Rx } from '@/lib/protocol'
-import { MAX_ASK, messageBytes, modulate, tagOf } from '@/lib/sound'
+import { MAX_ASK, messageBytes, modulate, tagOf, TUNE } from '@/lib/sound'
+import { decide, LADDER, tuner, type Tuner } from '@/lib/auto'
 import { cn, fmtDuration } from '@/lib/utils'
 
 // Not in TypeScript's DOM lib yet: https://developer.mozilla.org/docs/Web/API/BarcodeDetector
@@ -24,8 +25,8 @@ async function nativeDetector() {
   return (await BarcodeDetector.getSupportedFormats()).includes('qr_code') ? new BarcodeDetector({ formats: ['qr_code'] }) : null
 }
 
-// What the camera has read of the codes the phone showed, from their display sequence numbers,
-// and which blocks the phone's plain pass has already shown without the camera catching them.
+// What the camera has read of the codes the sender showed, from their display sequence numbers,
+// and which blocks the sender's plain pass has already shown without the camera catching them.
 type Track = {
   id: string
   seen: Set<number> // sequence numbers read
@@ -57,6 +58,31 @@ function rates(t: Track, rx: Rx) {
   return { shown: t.hi - t.lo + 1, read: t.seen.size, recentShown: Math.min(RECENT, t.hi - t.lo + 1), recent, missed: new Set(t.missed) }
 }
 
+// Auto speed, receiver side: measure each level the sender reports, and pick the next one.
+type Auto = {
+  tuner: Tuner
+  win: { level: number; t0: number; lo: number; hi: number } | null // codes seen at the sender's current level
+  target: number | null // level we've asked the sender for
+  sentAt: number
+}
+const TUNE_RETRY_MS = 3000 // repeat the command until the sender's codes show the new level
+
+function noteAuto(a: Auto, t: Track, level: number, seq: number, now: number) {
+  // Late codes from the previous level can still trickle in: only switch windows to the level we asked for.
+  if (a.win?.level !== level) {
+    if (a.win && a.target !== null && level !== a.target) return
+    a.win = { level, t0: now, lo: seq, hi: seq }
+    if (a.target === level) a.target = null
+  }
+  a.win.lo = Math.min(a.win.lo, seq)
+  a.win.hi = Math.max(a.win.hi, seq)
+  if (a.target !== null) return // waiting for the sender to switch
+  let read = 0
+  for (let s = a.win.lo; s <= a.win.hi; s++) if (t.seen.has(s)) read++
+  const next = decide(a.tuner, { level, shown: a.win.hi - a.win.lo + 1, read, ms: now - a.win.t0 }, now)
+  if (next !== null && next !== level) a.target = next
+}
+
 export function Receive() {
   const video = useRef<HTMLVideoElement>(null)
   const rxRef = useRef<Rx | null>(null)
@@ -70,9 +96,11 @@ export function Receive() {
   const [stats, setStats] = useState<ReturnType<typeof rates> | null>(null)
   const [speaker, setSpeaker] = useState<AudioContext | null>(null)
   const [asking, setAsking] = useState<number[]>([])
+  const auto = useRef<Auto>({ tuner: tuner(), win: null, target: null, sentAt: 0 })
+  const [autoView, setAutoView] = useState<{ level: number; target: number | null; readPerS: number } | null>(null)
   const error = window.isSecureContext
     ? camError
-    : 'The camera only works on HTTPS or localhost. Open this page on the laptop via localhost, or deploy it with HTTPS.'
+    : 'The camera only works on HTTPS or localhost. Open this page on the receiver via localhost, or deploy it with HTTPS.'
 
   useEffect(() => {
     if (done || !window.isSecureContext) return
@@ -84,6 +112,15 @@ export function Receive() {
       if (res.rx && track.current && res.seq !== undefined && res.sym !== undefined) {
         note(track.current, res.rx, res.seq, res.sym)
         setStats(rates(track.current, res.rx))
+        if (res.mode) {
+          // The sender is on Auto, showing level mode - 1.
+          const a = auto.current, now = performance.now()
+          noteAuto(a, track.current, res.mode - 1, res.seq, now)
+          const w = a.win!
+          let read = 0
+          for (let s = w.lo; s <= w.hi; s++) if (track.current.seen.has(s)) read++
+          setAutoView({ level: w.level, target: a.target, readPerS: now - w.t0 > 500 ? (read * 1000) / (now - w.t0) : 0 })
+        }
       }
       if (res.rx && res.changed) {
         // Time left from the rate new codes have arrived; about k codes (plus a few percent) finish the job.
@@ -136,17 +173,23 @@ export function Receive() {
     }
   }, [done])
 
-  // Speaker side of the sound back-channel: keep asking for the oldest codes the loop went past.
+  // Speaker side of the sound back-channel: tell an Auto sender its level, and ask for the oldest missed blocks.
   useEffect(() => {
     if (!speaker || done) return
     let busy = false
     const t = setInterval(() => {
       const tr = track.current, rx = rxRef.current
       if (busy || !tr || !rx) return
-      const now = performance.now()
-      const want = [...tr.missed].filter((i) => now - (tr.asked.get(i) ?? -Infinity) > RETRY_MS).slice(0, MAX_ASK)
-      if (!want.length) return
-      want.forEach((i) => tr.asked.set(i, now))
+      const now = performance.now(), a = auto.current
+      let want: number[]
+      if (a.target !== null && now - a.sentAt > TUNE_RETRY_MS) {
+        a.sentAt = now
+        want = [TUNE | a.target] // speed first: it helps every code from now on
+      } else {
+        want = [...tr.missed].filter((i) => now - (tr.asked.get(i) ?? -Infinity) > RETRY_MS).slice(0, MAX_ASK)
+        if (!want.length) return
+        want.forEach((i) => tr.asked.set(i, now))
+      }
       const pcm = modulate(messageBytes(tagOf(rx.id), want), speaker.sampleRate)
       const buf = speaker.createBuffer(1, pcm.length, speaker.sampleRate)
       buf.copyToChannel(pcm, 0)
@@ -158,7 +201,7 @@ export function Receive() {
         setAsking([])
       }
       busy = true
-      setAsking(want)
+      setAsking(want.filter((i) => i < TUNE))
       src.start()
     }, 200)
     return () => clearInterval(t)
@@ -177,6 +220,8 @@ export function Receive() {
   }
 
   const reset = () => {
+    auto.current = { tuner: tuner(), win: null, target: null, sentAt: 0 }
+    setAutoView(null)
     track.current = null
     setStats(null)
     rxRef.current = null
@@ -209,11 +254,20 @@ export function Receive() {
               </p>
               <p className="mt-1 text-[15px] text-muted-foreground">
                 {rx
-                  ? `${left > 0 ? `About ${fmtDuration(left)} left. ` : ''}Keep the phone steady. Missed codes cost little: the phone's recovery codes fill the gaps.`
-                  : 'Hold the phone up to the camera with the code showing.'}
+                  ? `${left > 0 ? `About ${fmtDuration(left)} left. ` : ''}Keep the sender steady. Missed codes cost little: the sender's recovery codes fill the gaps.`
+                  : 'Hold the sender up to the camera with the code showing.'}
               </p>
               {cam && <p className="mt-1 text-[13px] text-muted-foreground">{cam}</p>}
               {stats && stats.shown > 1 && <ReadRate stats={stats} />}
+              {autoView && (
+                <p className="mt-2 text-[15px]" role="status">
+                  <span className="font-semibold">Auto speed:</span> the sender shows {describe(LADDER[autoView.level])}
+                  {autoView.readPerS > 0 && `, ${autoView.readPerS.toFixed(1)} codes read a second`}.
+                  {!speaker
+                    ? ' Turn on sound below so this receiver can tune it.'
+                    : autoView.target !== null && ` Asking for ${describe(LADDER[autoView.target])}…`}
+                </p>
+              )}
               {rx && (
                 <div className="mt-4 grid grid-cols-[repeat(auto-fill,minmax(14px,1fr))] gap-1" aria-hidden>
                   {rx.blocks.map((b, i) => (
@@ -237,24 +291,26 @@ export function Receive() {
               )}
               <div className="mt-4 flex flex-col gap-1">
                 <Button variant={speaker ? 'default' : 'outline'} className="h-11 w-fit px-4 text-[15px]" onClick={toggleSpeaker}>
-                  {speaker ? <Volume2 /> : <VolumeX />} {speaker ? 'Asking the phone for missed codes' : 'Ask the phone for missed codes by sound'}
+                  {speaker ? <Volume2 /> : <VolumeX />} {speaker ? 'Talking to the sender by sound' : 'Talk to the sender by sound'}
                 </Button>
                 <p className="text-[13px] text-muted-foreground">
                   {asking.length
                     ? `Asking for code${asking.length > 1 ? 's' : ''} ${asking.map((i) => i + 1).join(', ')}…`
                     : speaker
-                      ? 'Near-silent tones from this laptop\'s speaker. Turn the volume up, and tap “Listen for replay requests” on the phone.'
-                      : 'Instead of waiting a whole loop, the phone replays what the camera missed. Needs the phone listening too.'}
+                      ? 'Near-silent tones from this receiver\'s speaker. Turn the volume up, and on the sender pick Auto or tap “Listen for replay requests”.'
+                      : 'Lets this receiver set an Auto sender\'s speed, and ask it to replay what the camera missed. Needs the sender listening too.'}
                 </p>
               </div>
             </div>
           </>
         )}
       </div>
-      <PhoneLink className="self-start" />
+      <SenderLink className="self-start" />
     </div>
   )
 }
+
+const describe = ({ per, ms }: { per: number; ms: number }) => `${per} code${per > 1 ? 's' : ''} every ${ms} ms`
 
 function ReadRate({ stats }: { stats: ReturnType<typeof rates> }) {
   const pct = Math.round((100 * stats.recent) / stats.recentShown)
@@ -267,7 +323,7 @@ function ReadRate({ stats }: { stats: ReturnType<typeof rates> }) {
         {dropped.toLocaleString()} dropped.
       </p>
       {stats.recentShown >= 30 && pct < 70 && (
-        <p className="text-[13px] text-destructive">Dropping a lot: pick a slower speed or fewer codes on the phone, or hold it closer and steadier.</p>
+        <p className="text-[13px] text-destructive">Dropping a lot: pick a slower speed or fewer codes on the sender, or hold it closer and steadier.</p>
       )}
     </div>
   )

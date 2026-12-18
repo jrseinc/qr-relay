@@ -105,14 +105,14 @@ for (const bytes of [utf8('{"a":1}\n'.repeat(500)), crypto.getRandomValues(new U
   const noise = new Uint8Array(9_999 * BLOCK)
   for (let i = 0, x = 1; i < noise.length; i++) noise[i] = (x = (x * 1103515245 + 12345) >>> 0) >>> 24 // varied bytes, like real data
   const enc = encode(noise, 'f')
-  assert.equal(QRCode.create(stamp(enc.frame(36 ** 4), 36 ** 5 - 1), { errorCorrectionLevel: FRAME_ECL }).version, 18)
+  assert.equal(QRCode.create(stamp(enc.frame(36 ** 4), 36 ** 5 - 1, 35), { errorCorrectionLevel: FRAME_ECL }).version, 18)
 }
 
 // receive reports each code's display sequence number and code number
 {
   const enc = encode(utf8('x'.repeat(3000)))
-  const r = receive(null, stamp(enc.frame(2), 1234))
-  assert.deepEqual([r.seq, r.sym, r.changed], [1234, 2, true])
+  const r = receive(null, stamp(enc.frame(2), 1234, 7))
+  assert.deepEqual([r.seq, r.sym, r.changed, r.mode], [1234, 2, true, 7])
 }
 
 console.log('protocol ok')

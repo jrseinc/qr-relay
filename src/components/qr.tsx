@@ -21,7 +21,7 @@ export function Qr({ text, className, label, ecl = 'M' }: { text: string; classN
 
 declare const __LAN_IP__: string
 
-// On localhost the phone can't reach "localhost": prefer the Cloudflare tunnel if one is running, else the laptop's LAN address.
+// On localhost the sender can't reach "localhost": prefer the Cloudflare tunnel if one is running, else the receiver's LAN address.
 export function senderUrl(tunnel = '') {
   if (tunnel) return `https://${tunnel}${location.pathname}#send`
   const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)
@@ -46,13 +46,13 @@ function useTunnel() {
   return host
 }
 
-export function PhoneLink({ className }: { className?: string }) {
+export function SenderLink({ className }: { className?: string }) {
   const url = senderUrl(useTunnel())
   return (
     <div className={cn('flex flex-col gap-4 rounded-3xl bg-blush p-6 text-blush-ink', className)}>
       <div>
-        <h2 className="text-2xl leading-tight font-extrabold">Open the sender on your phone</h2>
-        <p className="mt-1 text-[15px] opacity-80">Point the phone's camera here.</p>
+        <h2 className="text-2xl leading-tight font-extrabold">Open Send on the sender</h2>
+        <p className="mt-1 text-[15px] opacity-80">Point the sender's camera here.</p>
       </div>
       <Qr text={url} label="QR code that opens the sender page" className="mx-auto max-w-56" />
       <p className="text-center text-[13px] break-all opacity-75">{url}</p>

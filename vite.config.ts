@@ -5,7 +5,7 @@ import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vite'
 
-// LAN address so the "open on your phone" QR works while the laptop runs the dev server on localhost.
+// LAN address so the "open Send on the sender" QR works while the receiver runs the dev server on localhost.
 const lanIp = Object.values(os.networkInterfaces()).flat()
   .find((i) => i && i.family === 'IPv4' && !i.internal)?.address ?? ''
 
@@ -16,7 +16,7 @@ export default defineConfig({
     tailwindcss(),
     {
       // Dev only: pass on the quick tunnel's random hostname, which cloudflared serves on its metrics port (pinned in `npm run tunnel`).
-      // Only once it resolves: Cloudflare sometimes never publishes the name, and then the phone should get the LAN link instead.
+      // Only once it resolves: Cloudflare sometimes never publishes the name, and then the sender should get the LAN link instead.
       name: 'tunnel-host',
       configureServer(server) {
         server.middlewares.use('/tunnel-host', (_req, res) => {

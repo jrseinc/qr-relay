@@ -6,10 +6,11 @@ import { FilePreview } from '@/components/file-preview'
 import { Qr } from '@/components/qr'
 import { packFile } from '@/lib/file'
 import { encode, FRAME_ECL, MAX_BLOCKS, stamp } from '@/lib/protocol'
-import { Listener, tagOf } from '@/lib/sound'
+import { Listener, tagOf, TUNE, tuneOf } from '@/lib/sound'
+import { LADDER, START_LEVEL } from '@/lib/auto'
 import { cn, fmtBytes, fmtDuration } from '@/lib/utils'
 
-// Frame interval knob: slower suits weak laptop webcams, faster suits good ones.
+// Frame interval knob: slower suits weak receiver webcams, faster suits good ones.
 const SPEEDS = [
   { label: 'Slow', value: 600 },
   { label: 'Normal', value: 300 },
@@ -23,17 +24,47 @@ const GRIDS = [
   { label: '2', value: 2 },
   { label: '4', value: 4 },
 ]
+const AUTO = { label: 'Auto', value: 0 } // first in both groups: the receiver picks speed and codes on screen
 const MAX_FILE = 20 * 1024 ** 2 // refuse before packing; MAX_BLOCKS is the real limit after compression
 
 type Encoded = ReturnType<typeof encode>
+
+// Speed and codes on screen: set by hand, or Auto, where the receiver moves the sender up and down LADDER by sound.
+function useSpeed() {
+  const [auto, setAuto] = useState(false)
+  const [level, setLevel] = useState(START_LEVEL)
+  const [manual, setManual] = useState({ ms: 300, per: 1 })
+  const cur = auto ? LADDER[level] : manual
+  return {
+    auto, level, setLevel, ...cur,
+    // Auto in either group turns both to Auto; a number in either goes manual, starting from what's showing now.
+    onSpeed: (v: number) => (v ? (setManual({ per: cur.per, ms: v }), setAuto(false)) : setAuto(true)),
+    onGrid: (v: number) => (v ? (setManual({ ms: cur.ms, per: v }), setAuto(false)) : setAuto(true)),
+  }
+}
+type Speed = ReturnType<typeof useSpeed>
+
+function Controls({ speed, className, onAuto }: { speed: Speed; className?: string; onAuto?: () => void }) {
+  const pick = (set: (v: number) => void) => (v: number) => {
+    set(v)
+    if (!v) onAuto?.()
+  }
+  return (
+    <>
+      <Choice label="Speed" options={[AUTO, ...SPEEDS]} value={speed.auto ? 0 : speed.ms} set={pick(speed.onSpeed)} className={className} />
+      <Choice label="Codes on screen" options={[AUTO, ...GRIDS]} value={speed.auto ? 0 : speed.per} set={pick(speed.onGrid)} className={className} />
+    </>
+  )
+}
+const describe = ({ per, ms }: { per: number; ms: number }) => `${per} code${per > 1 ? 's' : ''} every ${ms} ms`
 
 export function Send() {
   const [text, setText] = useState('')
   const [file, setFile] = useState<File | null>(null)
   const [packed, setPacked] = useState<{ file: File; payload: Uint8Array } | null>(null)
   const [error, setError] = useState('')
-  const [ms, setMs] = useState(300)
-  const [per, setPer] = useState(1)
+  const speed = useSpeed()
+  const { ms, per } = speed
   const [showing, setShowing] = useState(false)
   const input = useRef<HTMLInputElement>(null)
 
@@ -65,7 +96,7 @@ export function Send() {
   }
 
   if (showing && enc && !tooBig)
-    return <Display enc={enc} name={file?.name} ms={ms} setMs={setMs} per={per} setPer={setPer} onBack={() => setShowing(false)} onDone={() => { clear(); setShowing(false) }} />
+    return <Display enc={enc} name={file?.name} speed={speed} onBack={() => setShowing(false)} onDone={() => { clear(); setShowing(false) }} />
 
   return (
     <div className="grid gap-4 md:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
@@ -124,12 +155,15 @@ export function Send() {
                 <Clock className="size-5" /> {n === 1 ? 'Instant' : `About ${fmtDuration(pass)}`}
               </p>
               <p className="mt-1 text-[15px]">
-                {n === 1 ? 'One code, read in a blink.' : 'If the camera reads every code. Any it misses cost about one extra code each: after one pass the phone sends recovery codes.'}
+                {n === 1
+                  ? 'One code, read in a blink.'
+                  : speed.auto
+                    ? `At the starting speed (${describe(speed)}). Auto then speeds up as far as the receiver's camera keeps up.`
+                    : 'If the camera reads every code. Any it misses cost about one extra code each: after one pass the sender shows recovery codes.'}
               </p>
               {n > 1 && (
                 <div className="mt-3 flex flex-wrap gap-2">
-                  <Choice label="Speed" options={SPEEDS} value={ms} set={setMs} className="border-brand-ink/20" />
-                  <Choice label="Codes on screen" options={GRIDS} value={per} set={setPer} className="border-brand-ink/20" />
+                  <Controls speed={speed} className="border-brand-ink/20" />
                 </div>
               )}
               <p className="mt-4 text-[15px]">
@@ -173,10 +207,10 @@ function Choice(props: { label: string; options: Opt[]; value: number; set: (v: 
 }
 
 function Display(props: {
-  enc: Encoded; name?: string; ms: number; setMs: (ms: number) => void; per: number; setPer: (n: number) => void
-  onBack: () => void; onDone: () => void
+  enc: Encoded; name?: string; speed: Speed; onBack: () => void; onDone: () => void
 }) {
-  const { enc, name, ms, setMs, per, setPer, onBack, onDone } = props
+  const { enc, name, speed, onBack, onDone } = props
+  const { ms, per } = speed
   const n = enc.k // blocks
   const k = Math.min(per, n) // codes on screen
   // Code numbers count up forever: 0..n-1 are the blocks themselves (one plain pass), then recovery codes.
@@ -185,7 +219,13 @@ function Display(props: {
   const cursor = useRef(k)
   const queue = useRef<number[]>([])
   const [playing, setPlaying] = useState(true)
-  const heard = useHeard(enc.id, n, queue)
+  // The receiver's "set level" commands apply only while Auto is on.
+  const tune = useRef<(level: number) => void>(() => {})
+  useEffect(() => {
+    tune.current = (level) => speed.auto && speed.setLevel(level)
+  })
+  const heard = useHeard(enc.id, n, queue, tune)
+  const mode = speed.auto ? speed.level + 1 : 0
 
   useEffect(() => {
     if (n <= k || !playing) return
@@ -201,7 +241,7 @@ function Display(props: {
     return () => clearInterval(t)
   }, [n, k, ms, playing])
 
-  const codes = useMemo(() => view.syms.slice(0, k).map((sym, j) => ({ sym, text: stamp(enc.frame(sym), view.seq + j) })), [view, k, enc])
+  const codes = useMemo(() => view.syms.slice(0, k).map((sym, j) => ({ sym, text: stamp(enc.frame(sym), view.seq + j, mode) })), [view, k, enc, mode])
   const at = Math.min(view.next, n)
   const recovery = Math.max(0, view.next - n)
   return (
@@ -235,17 +275,17 @@ function Display(props: {
             <Button variant="outline" className="h-11 w-11" aria-label={playing ? 'Pause' : 'Play'} onClick={() => setPlaying(!playing)}>
               {playing ? <Pause /> : <Play />}
             </Button>
-            <Choice label="Speed" options={SPEEDS} value={ms} set={setMs} />
-            <Choice label="Codes on screen" options={GRIDS} value={per} set={setPer} />
+            <Controls speed={speed} onAuto={() => heard.state !== 'on' && heard.start()} />
           </div>
-          <Listen heard={heard} />
+          {speed.auto && <p className="text-[13px] text-muted-foreground">Auto: {describe(speed)}, set by the receiver as its camera allows.</p>}
+          <Listen heard={heard} auto={speed.auto} />
         </div>
       )}
 
       <p className="w-full rounded-2xl bg-muted p-4 text-[15px]">
         Checksum <code className="font-mono font-semibold">{enc.crc}</code>. The receiver shows the same code once everything has arrived intact.
-        Turn your brightness up and hold the phone about 20–30 cm from the camera.
-        {k > 1 && ' Several codes at once need Chrome or Edge on the receiving laptop.'}
+        Turn your brightness up and hold the sender about 20–30 cm from the receiver's camera.
+        {k > 1 && ' Several codes at once need Chrome or Edge on the receiver.'}
       </p>
 
       <div className="flex w-full flex-wrap gap-2">
@@ -263,9 +303,9 @@ function Display(props: {
 type Heard = ReturnType<typeof useHeard>
 
 // Microphone side of the sound back-channel: queue the codes the receiver says it missed.
-function useHeard(id: string, n: number, queue: React.RefObject<number[]>) {
+function useHeard(id: string, n: number, queue: React.RefObject<number[]>, tune: React.RefObject<(level: number) => void>) {
   const [state, setState] = useState<'off' | 'starting' | 'on' | string>('off')
-  const [log, setLog] = useState({ requests: 0, codes: 0, last: [] as number[], at: 0, fresh: false })
+  const [log, setLog] = useState({ requests: 0, codes: 0, last: [] as number[], tuned: -1, at: 0, fresh: false })
   const stop = useRef<(() => void) | null>(null)
   useEffect(() => () => stop.current?.(), [])
 
@@ -283,11 +323,17 @@ function useHeard(id: string, n: number, queue: React.RefObject<number[]>) {
       const tag = tagOf(id)
       proc.onaudioprocess = (e) => {
         for (const m of listener.push(e.inputBuffer.getChannelData(0))) {
+          if (m.tag !== tag) continue
+          const t = tuneOf(m.indices), level = t === undefined ? -1 : t - TUNE
           const ask = m.indices.filter((i) => i < n)
-          if (m.tag !== tag || !ask.length) continue
+          if (level >= 0 && level < LADDER.length) tune.current(level)
+          else if (!ask.length) continue
           queue.current.push(...ask.filter((i) => !queue.current.includes(i)))
           const at = Date.now()
-          setLog((l) => ({ requests: l.requests + 1, codes: l.codes + ask.length, last: ask, at, fresh: true }))
+          setLog((l) => ({
+            requests: l.requests + (ask.length ? 1 : 0), codes: l.codes + ask.length,
+            last: ask, tuned: level < LADDER.length ? level : -1, at, fresh: true,
+          }))
           setTimeout(() => setLog((l) => (l.at === at ? { ...l, fresh: false } : l)), 2000) // highlight for 2 s
         }
       }
@@ -312,7 +358,7 @@ function useHeard(id: string, n: number, queue: React.RefObject<number[]>) {
   return { state, log, start, off }
 }
 
-function Listen({ heard }: { heard: Heard }) {
+function Listen({ heard, auto }: { heard: Heard; auto: boolean }) {
   const { state, log, start, off } = heard
   const fresh = log.fresh
 
@@ -325,9 +371,11 @@ function Listen({ heard }: { heard: Heard }) {
           <Mic /> Listen for replay requests
         </Button>
         <p className="text-[13px] text-muted-foreground">
-          {state === 'off' || state === 'starting'
-            ? 'The receiver can ask, by near-silent sound, for codes it missed. Uses the microphone; nothing is recorded.'
-            : state}
+          {state !== 'off' && state !== 'starting'
+            ? state
+            : auto
+              ? 'Auto needs this: the receiver sets the speed by near-silent sound. Uses the microphone; nothing is recorded.'
+              : 'The receiver can ask, by near-silent sound, for codes it missed. Uses the microphone; nothing is recorded.'}
         </p>
       </div>
     )
@@ -341,7 +389,11 @@ function Listen({ heard }: { heard: Heard }) {
     >
       <Mic className={cn('size-5 shrink-0', !fresh && 'animate-pulse')} />
       <span className="flex-1">
-        {fresh
+        {fresh && log.tuned >= 0 && !log.last.length
+          ? auto
+            ? `The receiver set the speed: ${describe(LADDER[log.tuned])}`
+            : 'The receiver asked for Auto speed. Pick Auto to let it.'
+          : fresh
           ? `Heard a request: replaying code${log.last.length > 1 ? 's' : ''} ${log.last.map((i) => i + 1).join(', ')}`
           : log.requests
             ? `Listening. ${log.requests} request${log.requests > 1 ? 's' : ''} heard, ${log.codes} code${log.codes > 1 ? 's' : ''} replayed.`

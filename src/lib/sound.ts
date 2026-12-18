@@ -6,7 +6,7 @@
 // Message bytes: <transfer tag> <index hi> <index lo>... <crc8>, one or more code indices.
 import { checksum } from './protocol.ts'
 
-// Calibration knob: lower if the phone doesn't hear it (some mics roll off near 20 kHz),
+// Calibration knob: lower if the sender doesn't hear it (some mics roll off near 20 kHz),
 // higher if people nearby hear a whine. Most adults hear nothing above ~17 kHz.
 export const BASE_HZ = 17_600
 const STEP_HZ = 100 // = 1 / 10 ms analysis block, so the tones fall on exact, orthogonal bins
@@ -17,10 +17,14 @@ export const MAX_ASK = 4 // indices per message: 1 + 2*4 + 1 bytes = 21 symbols,
 
 const hz = (tone: number) => BASE_HZ + tone * STEP_HZ
 
-// Tag a transfer so a phone ignores requests meant for another one.
+// Tag a transfer so a sender ignores requests meant for another one.
 export const tagOf = (id: string) => parseInt(checksum(id).slice(0, 2), 16)
 const crc8 = (b: number[]) => parseInt(checksum(b.map((x) => x.toString(16).padStart(2, '0')).join('')).slice(0, 2), 16)
 
+// A "set auto-speed level" command travels as an index above any real block (blocks stop at 10,000),
+// so a sender that doesn't know it just drops it as out of range.
+export const TUNE = 0xff00
+export const tuneOf = (indices: number[]) => indices.find((i) => i >= TUNE)
 export function messageBytes(tag: number, indices: number[]) {
   const b = [tag, ...indices.slice(0, MAX_ASK).flatMap((i) => [(i >> 8) & 0xff, i & 0xff])]
   return [...b, crc8(b)]

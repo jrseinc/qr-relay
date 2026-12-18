@@ -6,9 +6,10 @@
 // The receiver solves blocks as codes arrive ("peeling"), so any codes will do: a missed code costs about
 // one more code, not a wait for the loop to come round.
 //
-// Frame: QRR3|<seq>|<id>|<sym>|<payload length>|<crc32 of payload>|<kind t=text f=file>|<base45 block>
+// Frame: QRR4|<mode>|<seq>|<id>|<sym>|<payload length>|<crc32 of payload>|<kind t=text f=file>|<base45 block>
+// mode is 0 when speed is set by hand, or 1 + the auto-speed level the sender is showing (see auto.ts).
 // seq (base 36) counts every code the sender displays, for the receiver's read-rate stats; sym is base 36 too.
-const HEAD = /^QRR3\|([0-9a-z]+)\|([a-z0-9]+)\|([0-9a-z]+)\|(\d+)\|([0-9a-f]{8})\|([tf])\|/
+const HEAD = /^QRR4\|([0-9a-z])\|([0-9a-z]+)\|([a-z0-9]+)\|([0-9a-z]+)\|(\d+)\|([0-9a-f]{8})\|([tf])\|/
 // Blocks are sent as base45, which QR stores in its compact alphanumeric mode: 652 bytes make 978
 // characters, which with a worst-case header is a version 18 code at error correction L. (The test checks
 // a full frame stays at 18.) A multiple of 4, so elimination can XOR it as 32-bit words.
@@ -24,7 +25,7 @@ const TABLE = Array.from({ length: 256 }, (_, n) => {
   return n >>> 0
 })
 
-// CRC32, not SHA-256: crypto.subtle is missing on plain-http LAN pages (phone via dev server).
+// CRC32, not SHA-256: crypto.subtle is missing on plain-http LAN pages (sender via dev server).
 export function checksum(data: string | Uint8Array) {
   let c = ~0
   for (const b of typeof data === 'string' ? new TextEncoder().encode(data) : data) c = TABLE[(c ^ b) & 0xff] ^ (c >>> 8)
@@ -139,7 +140,7 @@ export function encode(data: Uint8Array, kind: Kind = 't') {
   }
 }
 
-export const stamp = (body: string, seq: number) => `QRR3|${seq.toString(36)}|${body}`
+export const stamp = (body: string, seq: number, mode = 0) => `QRR4|${mode.toString(36)}|${seq.toString(36)}|${body}`
 
 type Pending = { nbrs: Set<number>; data: Uint8Array }
 export type Rx = {
@@ -247,7 +248,7 @@ function eliminate(rx: Rx) {
   }
 }
 
-type Got = { rx: Rx | null; done?: Done; changed?: boolean; seq?: number; sym?: number }
+type Got = { rx: Rx | null; done?: Done; changed?: boolean; seq?: number; sym?: number; mode?: number }
 
 // Feed one scanned string. Returns the receive state (updated in place), whether the code was new,
 // the result once complete, and the code's display sequence number and code number (for read-rate stats).
@@ -255,8 +256,8 @@ export function receive(rx: Rx | null, raw: string): Got {
   const m = HEAD.exec(raw)
   // A plain QR code from anywhere: take its text as it is.
   if (!m) return { rx: null, done: { data: new TextEncoder().encode(raw), crc: null, ok: true, kind: 't' } }
-  const [head, s, id, sy, n, crc, kind] = m as unknown as [string, string, string, string, string, string, Kind]
-  const seq = parseInt(s, 36), sym = parseInt(sy, 36), len = Number(n), k = blocksFor(len)
+  const [head, md, s, id, sy, n, crc, kind] = m as unknown as [string, string, string, string, string, string, string, Kind]
+  const mode = parseInt(md, 36), seq = parseInt(s, 36), sym = parseInt(sy, 36), len = Number(n), k = blocksFor(len)
   let data: Uint8Array
   try {
     data = fromB45(raw.slice(head.length))
@@ -266,9 +267,9 @@ export function receive(rx: Rx | null, raw: string): Got {
   if (data.length !== BLOCK || k > MAX_BLOCKS) return { rx } // malformed frame, ignore
   const cur: Rx = rx?.id === id ? rx : { id, kind, len, crc, k, blocks: Array(k).fill(undefined), got: 0, syms: new Set(), waiting: new Map(), pending: [], tried: 0 }
   const changed = absorb(cur, sym, data)
-  if (cur.got < k) return { rx: cur, changed, seq, sym }
+  if (cur.got < k) return { rx: cur, changed, seq, sym, mode }
   const all = new Uint8Array(k * BLOCK)
   cur.blocks.forEach((b, i) => all.set(b!, i * BLOCK))
   const out = all.slice(0, len)
-  return { rx: null, done: { data: out, crc, ok: checksum(out) === crc, kind }, changed, seq, sym }
+  return { rx: null, done: { data: out, crc, ok: checksum(out) === crc, kind }, changed, seq, sym, mode }
 }
