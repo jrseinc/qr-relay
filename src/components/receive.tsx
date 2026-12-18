@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, Copy, ExternalLink, RotateCcw, ShieldAlert, Volume2, VolumeX } from 'lucide-react'
 import QrScanner from 'qr-scanner'
 import { Button } from '@/components/ui/button'
@@ -25,36 +25,33 @@ async function nativeDetector() {
 }
 
 // What the camera has read of the codes the phone showed, from their display sequence numbers,
-// and which chunks the loop has already gone past without the camera catching them.
+// and which blocks the phone's plain pass has already shown without the camera catching them.
 type Track = {
   id: string
   seen: Set<number> // sequence numbers read
   lo: number
   hi: number
-  cursor: number | null // chunk index the loop last showed
-  missed: Set<number> // chunks shown but not read, oldest first
-  asked: Map<number, number> // chunk -> when we asked for it by sound
+  cursor: number | null // block the plain pass last showed
+  missed: Set<number> // blocks shown but not received, oldest first
+  asked: Map<number, number> // block -> when we asked for it by sound
 }
 const RECENT = 100 // the live read rate covers the last this-many codes shown
-const RETRY_MS = 4000 // ask again for a code that still hasn't arrived
+const RETRY_MS = 4000 // ask again for a block that still hasn't arrived
 
-function note(t: Track, rx: Rx, seq: number, index: number) {
+function note(t: Track, rx: Rx, seq: number, sym: number) {
   if (seq < t.lo - 8) Object.assign(t, { seen: new Set(), lo: seq, hi: seq }) // the sender restarted its count
   t.seen.add(seq)
   t.lo = Math.min(t.lo, seq)
   t.hi = Math.max(t.hi, seq)
-  t.missed.delete(index)
-  if (t.asked.delete(index)) return // a replay we asked for: says nothing about where the loop is
-  const n = rx.total
-  if (t.cursor !== null) {
-    const gap = (index - t.cursor + n) % n
-    if (gap === 0 || gap > n / 2) return // same code again, or codes from one screen read out of order
-    for (let j = 1; j < gap; j++) if (rx.parts[(t.cursor + j) % n] === undefined) t.missed.add((t.cursor + j) % n)
-  }
-  t.cursor = index
+  if (t.asked.delete(sym)) return // a replay we asked for: says nothing about where the pass is
+  // Codes 0..k-1 are the plain pass, shown in order; anything after is a recovery code, so the pass is over.
+  const upTo = sym < rx.k ? sym : rx.k
+  for (let b = Math.max(0, (t.cursor ?? (sym < rx.k ? sym : 0) - 1) + 1); b < upTo; b++) if (!rx.blocks[b]) t.missed.add(b)
+  t.cursor = Math.max(t.cursor ?? -1, Math.min(sym, rx.k - 1))
 }
 
-function rates(t: Track) {
+function rates(t: Track, rx: Rx) {
+  for (const b of t.missed) if (rx.blocks[b]) t.missed.delete(b) // solved since, directly or by recovery codes
   let recent = 0
   for (let s = Math.max(t.lo, t.hi - RECENT + 1); s <= t.hi; s++) if (t.seen.has(s)) recent++
   return { shown: t.hi - t.lo + 1, read: t.seen.size, recentShown: Math.min(RECENT, t.hi - t.lo + 1), recent, missed: new Set(t.missed) }
@@ -84,16 +81,18 @@ export function Receive() {
       if (res.rx && res.rx.id !== rxRef.current?.id) started.current = performance.now()
       if (res.rx && res.rx.id !== track.current?.id && res.seq !== undefined)
         track.current = { id: res.rx.id, seen: new Set(), lo: res.seq, hi: res.seq, cursor: null, missed: new Set(), asked: new Map() }
-      if (res.rx && track.current && res.seq !== undefined && res.index !== undefined) {
-        note(track.current, res.rx, res.seq, res.index)
-        setStats(rates(track.current))
+      if (res.rx && track.current && res.seq !== undefined && res.sym !== undefined) {
+        note(track.current, res.rx, res.seq, res.sym)
+        setStats(rates(track.current, res.rx))
       }
-      if (res.rx && res.rx !== rxRef.current) {
-        // Time left from the rate new codes have arrived so far; optimistic near the end, when the last gaps wait for the loop.
-        const got = res.rx.parts.filter((p) => p !== undefined).length
-        setLeft(got > 1 ? ((res.rx.total - got) * (performance.now() - started.current)) / got : 0)
+      if (res.rx && res.changed) {
+        // Time left from the rate new codes have arrived; about k codes (plus a few percent) finish the job.
+        const codes = res.rx.syms.size
+        setLeft(codes > 1 ? (Math.max(0, res.rx.k * 1.03 - codes) * (performance.now() - started.current)) / codes : 0)
       }
-      if (res.rx !== rxRef.current) setRx((rxRef.current = res.rx))
+      // The decoder updates in place; a shallow copy tells React to redraw.
+      if (res.rx !== rxRef.current || res.changed) setRx(res.rx && { ...res.rx })
+      rxRef.current = res.rx
       if (res.done) setDone(res.done)
     }
     let live = true
@@ -185,7 +184,7 @@ export function Receive() {
     setDone(null)
   }
 
-  const got = rx ? rx.parts.filter((p) => p !== undefined).length : 0
+  const got = rx?.got ?? 0
 
   return (
     <div className="grid gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
@@ -206,23 +205,23 @@ export function Receive() {
             </div>
             <div className="rounded-3xl bg-muted p-5">
               <p className="text-xl leading-tight font-extrabold">
-                {rx ? `Receiving: ${got} of ${rx.total} codes` : 'Waiting for a QR code'}
+                {rx ? `Received ${got.toLocaleString()} of ${rx.k.toLocaleString()} parts` : 'Waiting for a QR code'}
               </p>
               <p className="mt-1 text-[15px] text-muted-foreground">
                 {rx
-                  ? `${left > 0 ? `About ${fmtDuration(left)} left. ` : ''}Keep the phone steady; missed codes come round again in the loop.`
+                  ? `${left > 0 ? `About ${fmtDuration(left)} left. ` : ''}Keep the phone steady. Missed codes cost little: the phone's recovery codes fill the gaps.`
                   : 'Hold the phone up to the camera with the code showing.'}
               </p>
               {cam && <p className="mt-1 text-[13px] text-muted-foreground">{cam}</p>}
               {stats && stats.shown > 1 && <ReadRate stats={stats} />}
               {rx && (
                 <div className="mt-4 grid grid-cols-[repeat(auto-fill,minmax(14px,1fr))] gap-1" aria-hidden>
-                  {rx.parts.map((p, i) => (
+                  {rx.blocks.map((b, i) => (
                     <div
                       key={i}
                       className={cn(
                         'aspect-square rounded-[3px]',
-                        p !== undefined ? 'bg-brand' : stats?.missed.has(i) ? 'bg-destructive/60' : 'bg-border',
+                        b ? 'bg-brand' : stats?.missed.has(i) ? 'bg-destructive/60' : 'bg-border',
                         asking.includes(i) && 'animate-pulse',
                       )}
                     />
@@ -231,8 +230,8 @@ export function Receive() {
               )}
               {rx && (
                 <p className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[13px] text-muted-foreground">
-                  <span><span className="mr-1 inline-block size-2.5 rounded-[2px] bg-brand" />Read</span>
-                  <span><span className="mr-1 inline-block size-2.5 rounded-[2px] bg-destructive/60" />Shown, missed</span>
+                  <span><span className="mr-1 inline-block size-2.5 rounded-[2px] bg-brand" />Received</span>
+                  <span><span className="mr-1 inline-block size-2.5 rounded-[2px] bg-destructive/60" />Missed, recovery codes will fill it</span>
                   <span><span className="mr-1 inline-block size-2.5 rounded-[2px] bg-border" />Not shown yet</span>
                 </p>
               )}
@@ -279,10 +278,11 @@ function Result({ done, onReset }: { done: Done; onReset: () => void }) {
   const [file, setFile] = useState<File | null>(null)
   const [bad, setBad] = useState(false)
   const isFile = done.kind === 'f'
-  const url = !isFile && /^https?:\/\/\S+$/.test(done.text.trim()) ? done.text.trim() : null
+  const text = useMemo(() => (isFile ? '' : new TextDecoder().decode(done.data)), [done, isFile])
+  const url = !isFile && /^https?:\/\/\S+$/.test(text.trim()) ? text.trim() : null
 
   useEffect(() => {
-    if (isFile && done.ok) unpackFile(done.text).then(setFile, () => setBad(true))
+    if (isFile && done.ok) unpackFile(done.data).then(setFile, () => setBad(true))
   }, [done, isFile])
 
   const ok = done.ok && !bad
@@ -308,7 +308,7 @@ function Result({ done, onReset }: { done: Done; onReset: () => void }) {
       ) : (
         <>
           <label htmlFor="received-text" className="sr-only">Received text</label>
-          <Textarea id="received-text" readOnly value={done.text} className="max-h-[50vh] min-h-32 rounded-2xl p-4 font-mono text-base!" />
+          <Textarea id="received-text" readOnly value={text} className="max-h-[50vh] min-h-32 rounded-2xl p-4 font-mono text-base!" />
         </>
       )}
       <div className="flex flex-wrap gap-2">
@@ -316,7 +316,7 @@ function Result({ done, onReset }: { done: Done; onReset: () => void }) {
           <Button
             className="h-11 px-4 text-[15px]"
             onClick={async () => {
-              await navigator.clipboard.writeText(done.text)
+              await navigator.clipboard.writeText(text)
               setCopied(true)
             }}
           >

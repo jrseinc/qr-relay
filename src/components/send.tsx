@@ -5,7 +5,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { FilePreview } from '@/components/file-preview'
 import { Qr } from '@/components/qr'
 import { packFile } from '@/lib/file'
-import { encode, FILE_CHUNK, FRAME_ECL, MAX_FRAMES, stamp } from '@/lib/protocol'
+import { encode, FRAME_ECL, MAX_BLOCKS, stamp } from '@/lib/protocol'
 import { Listener, tagOf } from '@/lib/sound'
 import { cn, fmtBytes, fmtDuration } from '@/lib/utils'
 
@@ -23,14 +23,14 @@ const GRIDS = [
   { label: '2', value: 2 },
   { label: '4', value: 4 },
 ]
-const MAX_FILE = 20 * 1024 ** 2 // refuse before packing; MAX_FRAMES is the real limit after compression
+const MAX_FILE = 20 * 1024 ** 2 // refuse before packing; MAX_BLOCKS is the real limit after compression
 
 type Encoded = ReturnType<typeof encode>
 
 export function Send() {
   const [text, setText] = useState('')
   const [file, setFile] = useState<File | null>(null)
-  const [packed, setPacked] = useState<{ file: File; payload: string } | null>(null)
+  const [packed, setPacked] = useState<{ file: File; payload: Uint8Array } | null>(null)
   const [error, setError] = useState('')
   const [ms, setMs] = useState(300)
   const [per, setPer] = useState(1)
@@ -47,17 +47,20 @@ export function Send() {
     return () => { live = false }
   }, [file])
 
-  const payload = file ? (packed?.file === file ? packed.payload : null) : text
-  const enc = useMemo(() => (payload ? (file ? encode(payload, 'f', FILE_CHUNK) : encode(payload, 't')) : null), [payload, file])
-  const n = enc?.frames.length ?? 0
-  const tooBig = n > MAX_FRAMES
-  const loop = Math.ceil(n / per) * ms
+  const filePayload = file && packed?.file === file ? packed.payload : null
+  const enc = useMemo(
+    () => (file ? filePayload && encode(filePayload, 'f') : text ? encode(new TextEncoder().encode(text), 't') : null),
+    [file, filePayload, text],
+  )
+  const n = enc?.k ?? 0
+  const tooBig = n > MAX_BLOCKS
+  const pass = Math.ceil(n / per) * ms
 
   const clear = () => { setText(''); setFile(null); setPacked(null); setError('') }
   const pick = (f?: File) => {
     if (!f) return
     clear()
-    if (f.size > MAX_FILE) setError(`${f.name} is ${fmtBytes(f.size)}. The limit is about 6.6 MB after compression.`)
+    if (f.size > MAX_FILE) setError(`${f.name} is ${fmtBytes(f.size)}. The limit is about 6.5 MB after compression.`)
     else setFile(f)
   }
 
@@ -114,14 +117,14 @@ export function Send() {
           <p className="mt-1 text-4xl leading-[1.05] font-extrabold">
             {!enc ? 'Type or attach a file' : tooBig ? 'Too large to send' : n === 1 ? 'Fits in one QR code' : `${n.toLocaleString()} QR codes`}
           </p>
-          {tooBig && <p className="mt-2 text-[15px]">That needs {n.toLocaleString()} codes; the limit is {MAX_FRAMES.toLocaleString()}. Try a smaller file.</p>}
+          {tooBig && <p className="mt-2 text-[15px]">That needs {n.toLocaleString()} codes; the limit is {MAX_BLOCKS.toLocaleString()}. Try a smaller file.</p>}
           {enc && !tooBig && (
             <>
               <p className="mt-4 flex items-center gap-2 text-xl font-bold">
-                <Clock className="size-5" /> {n === 1 ? 'Instant' : `About ${fmtDuration(loop)}`}
+                <Clock className="size-5" /> {n === 1 ? 'Instant' : `About ${fmtDuration(pass)}`}
               </p>
               <p className="mt-1 text-[15px]">
-                {n === 1 ? 'One code, read in a blink.' : 'One full loop at this speed. Codes the camera misses come round again, which adds time.'}
+                {n === 1 ? 'One code, read in a blink.' : 'If the camera reads every code. Any it misses cost about one extra code each: after one pass the phone sends recovery codes.'}
               </p>
               {n > 1 && (
                 <div className="mt-3 flex flex-wrap gap-2">
@@ -174,11 +177,12 @@ function Display(props: {
   onBack: () => void; onDone: () => void
 }) {
   const { enc, name, ms, setMs, per, setPer, onBack, onDone } = props
-  const n = enc.frames.length
-  const k = Math.min(per, n)
-  // Each displayed code gets the next sequence number. Codes the receiver asked for go first, then the loop carries on.
-  const [view, setView] = useState({ seq: 0, idx: Array.from({ length: k }, (_, j) => j), at: k })
-  const cursor = useRef(k % n)
+  const n = enc.k // blocks
+  const k = Math.min(per, n) // codes on screen
+  // Code numbers count up forever: 0..n-1 are the blocks themselves (one plain pass), then recovery codes.
+  // Each displayed code also gets the next sequence number. Blocks the receiver asked for by sound go first.
+  const [view, setView] = useState({ seq: 0, syms: Array.from({ length: k }, (_, j) => j), next: k })
+  const cursor = useRef(k)
   const queue = useRef<number[]>([])
   const [playing, setPlaying] = useState(true)
   const heard = useHeard(enc.id, n, queue)
@@ -186,22 +190,20 @@ function Display(props: {
   useEffect(() => {
     if (n <= k || !playing) return
     const t = setInterval(() => {
-      const idx: number[] = []
-      while (idx.length < k && queue.current.length) {
+      const syms: number[] = []
+      while (syms.length < k && queue.current.length) {
         const q = queue.current.shift()!
-        if (!idx.includes(q)) idx.push(q)
+        if (!syms.includes(q)) syms.push(q)
       }
-      while (idx.length < k) {
-        idx.push(cursor.current)
-        cursor.current = (cursor.current + 1) % n
-      }
-      const at = cursor.current === 0 ? n : cursor.current
-      setView((v) => ({ seq: v.seq + k, idx, at }))
+      while (syms.length < k) syms.push(cursor.current++)
+      setView((v) => ({ seq: v.seq + k, syms, next: cursor.current }))
     }, ms)
     return () => clearInterval(t)
   }, [n, k, ms, playing])
 
-  const at = Math.min(view.at, n)
+  const codes = useMemo(() => view.syms.slice(0, k).map((sym, j) => ({ sym, text: stamp(enc.frame(sym), view.seq + j) })), [view, k, enc])
+  const at = Math.min(view.next, n)
+  const recovery = Math.max(0, view.next - n)
   return (
     <div className="mx-auto flex w-full max-w-xl flex-col items-center gap-5">
       {name && <p className="w-full truncate text-[15px] font-semibold">Sending {name}</p>}
@@ -213,16 +215,18 @@ function Display(props: {
         )}
       >
         {/* Keyed by slot, not frame: each canvas stays put and is redrawn, instead of being replaced by a blank one every tick. */}
-        {view.idx.slice(0, k).map((f, j) => (
-          <Qr key={j} ecl={FRAME_ECL} text={stamp(enc.frames[f], view.seq + j)} label={n > 1 ? `QR code, frame ${f + 1} of ${n}` : 'QR code to scan'} />
+        {codes.map(({ sym, text }, j) => (
+          <Qr key={j} ecl={FRAME_ECL} text={text} label={n === 1 ? 'QR code to scan' : sym < n ? `QR code ${sym + 1} of ${n}` : 'Recovery QR code'} />
         ))}
       </div>
 
       {n > 1 && (
         <div className="flex w-full flex-col gap-3">
           <div className="flex items-center justify-between gap-3 text-[15px]">
-            <span className="font-semibold">Frame {at.toLocaleString()} of {n.toLocaleString()}</span>
-            <span className="text-muted-foreground">One loop takes about {fmtDuration(Math.ceil(n / k) * ms)}</span>
+            <span className="font-semibold">
+              {recovery ? `${recovery.toLocaleString()} recovery code${recovery > 1 ? 's' : ''} sent` : `Code ${at.toLocaleString()} of ${n.toLocaleString()}`}
+            </span>
+            <span className="text-muted-foreground">One pass takes about {fmtDuration(Math.ceil(n / k) * ms)}</span>
           </div>
           <div className="h-2 overflow-hidden rounded-full bg-muted">
             <div className="h-full rounded-full bg-brand" style={{ width: `${(at / n) * 100}%` }} />
