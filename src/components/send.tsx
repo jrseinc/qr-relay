@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowLeft, Check, Clock, Paperclip, Pause, Play, QrCode, X } from 'lucide-react'
+import { ArrowLeft, Check, Clock, Mic, MicOff, Paperclip, Pause, Play, QrCode, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { FilePreview } from '@/components/file-preview'
 import { Qr } from '@/components/qr'
 import { packFile } from '@/lib/file'
-import { encode, FILE_CHUNK, FRAME_ECL, MAX_FRAMES } from '@/lib/protocol'
+import { encode, FILE_CHUNK, FRAME_ECL, MAX_FRAMES, stamp } from '@/lib/protocol'
+import { Listener, tagOf } from '@/lib/sound'
 import { cn, fmtBytes, fmtDuration } from '@/lib/utils'
 
 // Frame interval knob: slower suits weak laptop webcams, faster suits good ones.
@@ -175,15 +176,32 @@ function Display(props: {
   const { enc, name, ms, setMs, per, setPer, onBack, onDone } = props
   const n = enc.frames.length
   const k = Math.min(per, n)
-  const [i, setI] = useState(0)
+  // Each displayed code gets the next sequence number. Codes the receiver asked for go first, then the loop carries on.
+  const [view, setView] = useState({ seq: 0, idx: Array.from({ length: k }, (_, j) => j), at: k })
+  const cursor = useRef(k % n)
+  const queue = useRef<number[]>([])
   const [playing, setPlaying] = useState(true)
+  const heard = useHeard(enc.id, n, queue)
 
   useEffect(() => {
     if (n <= k || !playing) return
-    const t = setInterval(() => setI((x) => (x + k) % n), ms)
+    const t = setInterval(() => {
+      const idx: number[] = []
+      while (idx.length < k && queue.current.length) {
+        const q = queue.current.shift()!
+        if (!idx.includes(q)) idx.push(q)
+      }
+      while (idx.length < k) {
+        idx.push(cursor.current)
+        cursor.current = (cursor.current + 1) % n
+      }
+      const at = cursor.current === 0 ? n : cursor.current
+      setView((v) => ({ seq: v.seq + k, idx, at }))
+    }, ms)
     return () => clearInterval(t)
   }, [n, k, ms, playing])
 
+  const at = Math.min(view.at, n)
   return (
     <div className="mx-auto flex w-full max-w-xl flex-col items-center gap-5">
       {name && <p className="w-full truncate text-[15px] font-semibold">Sending {name}</p>}
@@ -195,19 +213,19 @@ function Display(props: {
         )}
       >
         {/* Keyed by slot, not frame: each canvas stays put and is redrawn, instead of being replaced by a blank one every tick. */}
-        {Array.from({ length: k }, (_, j) => (i + j) % n).map((f, j) => (
-          <Qr key={j} ecl={FRAME_ECL} text={enc.frames[f]} label={n > 1 ? `QR code, frame ${f + 1} of ${n}` : 'QR code to scan'} />
+        {view.idx.slice(0, k).map((f, j) => (
+          <Qr key={j} ecl={FRAME_ECL} text={stamp(enc.frames[f], view.seq + j)} label={n > 1 ? `QR code, frame ${f + 1} of ${n}` : 'QR code to scan'} />
         ))}
       </div>
 
       {n > 1 && (
         <div className="flex w-full flex-col gap-3">
           <div className="flex items-center justify-between gap-3 text-[15px]">
-            <span className="font-semibold">Frame {Math.min(i + k, n).toLocaleString()} of {n.toLocaleString()}</span>
+            <span className="font-semibold">Frame {at.toLocaleString()} of {n.toLocaleString()}</span>
             <span className="text-muted-foreground">One loop takes about {fmtDuration(Math.ceil(n / k) * ms)}</span>
           </div>
           <div className="h-2 overflow-hidden rounded-full bg-muted">
-            <div className="h-full rounded-full bg-brand" style={{ width: `${(Math.min(i + k, n) / n) * 100}%` }} />
+            <div className="h-full rounded-full bg-brand" style={{ width: `${(at / n) * 100}%` }} />
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="outline" className="h-11 w-11" aria-label={playing ? 'Pause' : 'Play'} onClick={() => setPlaying(!playing)}>
@@ -216,6 +234,7 @@ function Display(props: {
             <Choice label="Speed" options={SPEEDS} value={ms} set={setMs} />
             <Choice label="Codes on screen" options={GRIDS} value={per} set={setPer} />
           </div>
+          <Listen heard={heard} />
         </div>
       )}
 
@@ -233,6 +252,100 @@ function Display(props: {
           <Check /> Done, clear it
         </Button>
       </div>
+    </div>
+  )
+}
+
+type Heard = ReturnType<typeof useHeard>
+
+// Microphone side of the sound back-channel: queue the codes the receiver says it missed.
+function useHeard(id: string, n: number, queue: React.RefObject<number[]>) {
+  const [state, setState] = useState<'off' | 'starting' | 'on' | string>('off')
+  const [log, setLog] = useState({ requests: 0, codes: 0, last: [] as number[], at: 0, fresh: false })
+  const stop = useRef<(() => void) | null>(null)
+  useEffect(() => () => stop.current?.(), [])
+
+  const start = async () => {
+    setState('starting')
+    try {
+      // The browser's voice processing would filter out the tones, so ask for the raw signal.
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } })
+      const ctx = new AudioContext()
+      await ctx.resume()
+      const src = ctx.createMediaStreamSource(stream)
+      // ponytail: ScriptProcessorNode is deprecated but runs everywhere with no extra module; move to an AudioWorklet if browsers drop it.
+      const proc = ctx.createScriptProcessor(4096, 1, 1)
+      const listener = new Listener(ctx.sampleRate)
+      const tag = tagOf(id)
+      proc.onaudioprocess = (e) => {
+        for (const m of listener.push(e.inputBuffer.getChannelData(0))) {
+          const ask = m.indices.filter((i) => i < n)
+          if (m.tag !== tag || !ask.length) continue
+          queue.current.push(...ask.filter((i) => !queue.current.includes(i)))
+          const at = Date.now()
+          setLog((l) => ({ requests: l.requests + 1, codes: l.codes + ask.length, last: ask, at, fresh: true }))
+          setTimeout(() => setLog((l) => (l.at === at ? { ...l, fresh: false } : l)), 2000) // highlight for 2 s
+        }
+      }
+      src.connect(proc)
+      proc.connect(ctx.destination) // a processor only runs when connected; its output stays silent
+      stop.current = () => {
+        proc.disconnect()
+        src.disconnect()
+        stream.getTracks().forEach((t) => t.stop())
+        ctx.close()
+      }
+      setState('on')
+    } catch (e) {
+      setState(`Couldn't use the microphone: ${e}`)
+    }
+  }
+  const off = () => {
+    stop.current?.()
+    stop.current = null
+    setState('off')
+  }
+  return { state, log, start, off }
+}
+
+function Listen({ heard }: { heard: Heard }) {
+  const { state, log, start, off } = heard
+  const fresh = log.fresh
+
+  if (!window.isSecureContext)
+    return <p className="text-[13px] text-muted-foreground">Replay requests by sound need HTTPS: open the sender from the deployed site.</p>
+  if (state !== 'on')
+    return (
+      <div className="flex flex-col gap-1">
+        <Button variant="outline" className="h-11 w-fit px-4 text-[15px]" disabled={state === 'starting'} onClick={start}>
+          <Mic /> Listen for replay requests
+        </Button>
+        <p className="text-[13px] text-muted-foreground">
+          {state === 'off' || state === 'starting'
+            ? 'The receiver can ask, by near-silent sound, for codes it missed. Uses the microphone; nothing is recorded.'
+            : state}
+        </p>
+      </div>
+    )
+  return (
+    <div
+      role="status"
+      className={cn(
+        'flex flex-wrap items-center gap-3 rounded-2xl p-3 text-[15px] transition-colors duration-500',
+        fresh ? 'bg-brand text-brand-ink' : 'bg-muted',
+      )}
+    >
+      <Mic className={cn('size-5 shrink-0', !fresh && 'animate-pulse')} />
+      <span className="flex-1">
+        {fresh
+          ? `Heard a request: replaying code${log.last.length > 1 ? 's' : ''} ${log.last.map((i) => i + 1).join(', ')}`
+          : log.requests
+            ? `Listening. ${log.requests} request${log.requests > 1 ? 's' : ''} heard, ${log.codes} code${log.codes > 1 ? 's' : ''} replayed.`
+            : 'Listening for replay requests…'}
+      </span>
+      <Button variant="ghost" className="h-9 px-3" onClick={off}>
+        <MicOff /> Stop
+      </Button>
     </div>
   )
 }

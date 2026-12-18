@@ -4,6 +4,7 @@ Send text from one device to another through QR codes: a password or link from y
 
 - **Send** (phone): type or paste text, or attach any file up to about 6.6 MB. Short text fits in one QR code; longer text plays as a looping sequence.
 - **Receive** (laptop): scans with the webcam, collects codes in any order, and verifies the result with a CRC32 checksum.
+- **Replay by sound** (optional): the receiver shows its live read rate, and can ask the phone for codes it missed with near-ultrasonic tones (17.6–19.2 kHz) from the laptop speaker. The phone listens with its microphone, which needs HTTPS.
 
 Everything runs in the browser. Nothing is uploaded or stored.
 

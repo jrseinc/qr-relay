@@ -1,5 +1,6 @@
-// Frame: QRR1|<id>|<index>|<total>|<crc32 of whole payload>|<kind t=text f=file>|<chunk text>
-const HEAD = /^QRR1\|([a-z0-9]+)\|(\d+)\|(\d+)\|([0-9a-f]{8})\|([tf])\|/
+// Frame: QRR2|<seq>|<id>|<index>|<total>|<crc32 of whole payload>|<kind t=text f=file>|<chunk text>
+// seq (base 36) counts every code the sender displays, so the receiver can tell exactly how many it missed.
+const HEAD = /^QRR2\|([0-9a-z]+)\|([a-z0-9]+)\|(\d+)\|(\d+)\|([0-9a-f]{8})\|([tf])\|/
 export const CHUNK_BYTES = 500
 // File chunks are base45, which QR stores in its compact alphanumeric mode: 990 characters (660 bytes of file)
 // make a version 18 code at error correction L, the same density as a 500-byte text chunk at M.
@@ -42,28 +43,35 @@ export function encode(text: string, kind: Kind = 't', max = CHUNK_BYTES) {
   const crc = checksum(text)
   const chunks = split(text, max)
   return {
+    id,
     crc,
     bytes: new TextEncoder().encode(text).length,
-    frames: chunks.map((c, i) => `QRR1|${id}|${i}|${chunks.length}|${crc}|${kind}|${c}`),
+    // Frame bodies; stamp() adds the display sequence number when a code is shown.
+    frames: chunks.map((c, i) => `${id}|${i}|${chunks.length}|${crc}|${kind}|${c}`),
   }
 }
+
+export const stamp = (body: string, seq: number) => `QRR2|${seq.toString(36)}|${body}`
 
 export type Rx = { id: string; total: number; crc: string; kind: Kind; parts: (string | undefined)[] }
 export type Done = { text: string; crc: string | null; ok: boolean; kind: Kind }
 
-// Feed one scanned string. Returns the updated receive state, plus the result once complete.
-export function receive(rx: Rx | null, raw: string): { rx: Rx | null; done?: Done } {
+type Got = { rx: Rx | null; done?: Done; seq?: number; index?: number }
+
+// Feed one scanned string. Returns the updated receive state, plus the result once complete,
+// and the frame's display sequence number and chunk index (for the receiver's read-rate stats).
+export function receive(rx: Rx | null, raw: string): Got {
   const m = HEAD.exec(raw)
   if (!m) return { rx: null, done: { text: raw, crc: null, ok: true, kind: 't' } } // plain QR from anywhere
-  const [head, id, i, n, crc, kind] = m as unknown as [string, string, string, string, string, Kind]
-  const total = Number(n)
-  if (Number(i) >= total || total > MAX_FRAMES) return { rx } // malformed frame, ignore
+  const [head, s, id, i, n, crc, kind] = m as unknown as [string, string, string, string, string, string, Kind]
+  const total = Number(n), seq = parseInt(s, 36), index = Number(i)
+  if (index >= total || total > MAX_FRAMES) return { rx } // malformed frame, ignore
   const base = rx?.id === id ? rx : { id, total, crc, kind, parts: Array<string | undefined>(total).fill(undefined) }
-  if (base.parts[Number(i)] !== undefined) return { rx: base } // duplicate frame
+  if (base.parts[index] !== undefined) return { rx: base, seq, index } // duplicate frame
   const parts = base.parts.slice()
-  parts[Number(i)] = raw.slice(head.length)
+  parts[index] = raw.slice(head.length)
   const next = { ...base, parts }
-  if (parts.includes(undefined)) return { rx: next }
+  if (parts.includes(undefined)) return { rx: next, seq, index }
   const text = next.parts.join('')
-  return { rx: null, done: { text, crc, ok: checksum(text) === crc, kind: next.kind } }
+  return { rx: null, done: { text, crc, ok: checksum(text) === crc, kind: next.kind }, seq, index }
 }
