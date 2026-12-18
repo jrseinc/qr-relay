@@ -1,7 +1,12 @@
 // Frame: QRR1|<id>|<index>|<total>|<crc32 of whole payload>|<kind t=text f=file>|<chunk text>
 const HEAD = /^QRR1\|([a-z0-9]+)\|(\d+)\|(\d+)\|([0-9a-f]{8})\|([tf])\|/
 export const CHUNK_BYTES = 500
-export const MAX_FRAMES = 10_000 // ~3.7 MB of file; about 50 min at Normal speed
+// File chunks are base45, which QR stores in its compact alphanumeric mode: 990 characters (660 bytes of file)
+// make a version 18 code at error correction L, the same density as a 500-byte text chunk at M.
+export const FILE_CHUNK = 990
+// Frames are shown on a screen, a clean signal, so low error correction buys about 30% more data per code.
+export const FRAME_ECL = 'L'
+export const MAX_FRAMES = 10_000 // ~6.6 MB of file
 export type Kind = 't' | 'f'
 
 const TABLE = Array.from({ length: 256 }, (_, n) => {

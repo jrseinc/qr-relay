@@ -1,7 +1,8 @@
 // Run: npm test
 import assert from 'node:assert/strict'
-import { unpackFile, packFile } from './file.ts'
-import { checksum, encode, receive, type Done, type Kind, type Rx } from './protocol.ts'
+import QRCode from 'qrcode'
+import { fromB45, packFile, toB45, unpackFile } from './file.ts'
+import { checksum, encode, FILE_CHUNK, FRAME_ECL, receive, type Done, type Kind, type Rx } from './protocol.ts'
 
 assert.equal(checksum('123456789'), 'cbf43926') // standard CRC32 check value
 
@@ -45,3 +46,15 @@ for (const bytes of [new TextEncoder().encode('{"a":1}\n'.repeat(500)), crypto.g
 }
 
 console.log('protocol ok')
+
+// base45: RFC 9285 vectors, and every byte value both ways
+const enc8 = (t: string) => new TextEncoder().encode(t)
+assert.equal(toB45(enc8('AB')), 'BB8')
+assert.equal(toB45(enc8('Hello!!')), '%69 VD92EX0')
+assert.equal(toB45(enc8('base-45')), 'UJCLQE7W581')
+const every = Uint8Array.from({ length: 257 }, (_, i) => (i * 7) % 256)
+assert.deepEqual(fromB45(toB45(every)), every)
+
+// a full file chunk stays at today's code density (version 18), in alphanumeric mode
+const fileFrame = encode(await packFile(new File([crypto.getRandomValues(new Uint8Array(5000))], 'x.bin')), 'f', FILE_CHUNK).frames[0]
+assert.equal(QRCode.create(fileFrame, { errorCorrectionLevel: FRAME_ECL }).version, 18)

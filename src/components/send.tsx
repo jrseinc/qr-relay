@@ -5,7 +5,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { FilePreview } from '@/components/file-preview'
 import { Qr } from '@/components/qr'
 import { packFile } from '@/lib/file'
-import { encode, MAX_FRAMES } from '@/lib/protocol'
+import { encode, FILE_CHUNK, FRAME_ECL, MAX_FRAMES } from '@/lib/protocol'
 import { cn, fmtBytes, fmtDuration } from '@/lib/utils'
 
 // Frame interval knob: slower suits weak laptop webcams, faster suits good ones.
@@ -13,6 +13,8 @@ const SPEEDS = [
   { label: 'Slow', value: 600 },
   { label: 'Normal', value: 300 },
   { label: 'Fast', value: 150 },
+  { label: 'Turbo', value: 100 },
+  { label: 'Max', value: 66 }, // about two frames of a 30 fps webcam per code: the practical floor
 ]
 // Codes shown at once: more is faster but each code is smaller, so it needs a sharper camera held closer.
 const GRIDS = [
@@ -45,7 +47,7 @@ export function Send() {
   }, [file])
 
   const payload = file ? (packed?.file === file ? packed.payload : null) : text
-  const enc = useMemo(() => (payload ? encode(payload, file ? 'f' : 't') : null), [payload, file])
+  const enc = useMemo(() => (payload ? (file ? encode(payload, 'f', FILE_CHUNK) : encode(payload, 't')) : null), [payload, file])
   const n = enc?.frames.length ?? 0
   const tooBig = n > MAX_FRAMES
   const loop = Math.ceil(n / per) * ms
@@ -54,7 +56,7 @@ export function Send() {
   const pick = (f?: File) => {
     if (!f) return
     clear()
-    if (f.size > MAX_FILE) setError(`${f.name} is ${fmtBytes(f.size)}. The limit is about 3.7 MB after compression.`)
+    if (f.size > MAX_FILE) setError(`${f.name} is ${fmtBytes(f.size)}. The limit is about 6.6 MB after compression.`)
     else setFile(f)
   }
 
@@ -192,8 +194,9 @@ function Display(props: {
           k === 4 && 'grid-cols-2',
         )}
       >
-        {Array.from({ length: k }, (_, j) => (i + j) % n).map((f) => (
-          <Qr key={f} text={enc.frames[f]} label={n > 1 ? `QR code, frame ${f + 1} of ${n}` : 'QR code to scan'} />
+        {/* Keyed by slot, not frame: each canvas stays put and is redrawn, instead of being replaced by a blank one every tick. */}
+        {Array.from({ length: k }, (_, j) => (i + j) % n).map((f, j) => (
+          <Qr key={j} ecl={FRAME_ECL} text={enc.frames[f]} label={n > 1 ? `QR code, frame ${f + 1} of ${n}` : 'QR code to scan'} />
         ))}
       </div>
 

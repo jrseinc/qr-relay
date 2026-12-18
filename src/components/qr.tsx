@@ -1,13 +1,14 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import QRCode from 'qrcode'
 import { cn } from '@/lib/utils'
 
 // Always black on white with a quiet zone, whatever the theme: scanners need the contrast.
-export function Qr({ text, className, label }: { text: string; className?: string; label: string }) {
+export function Qr({ text, className, label, ecl = 'M' }: { text: string; className?: string; label: string; ecl?: 'L' | 'M' }) {
   const ref = useRef<HTMLCanvasElement>(null)
-  useEffect(() => {
-    QRCode.toCanvas(ref.current!, text, { errorCorrectionLevel: 'M', margin: 2, width: 720 })
-  }, [text])
+  // Layout effect: draw before the browser paints, so a new code never shows as a blank canvas.
+  useLayoutEffect(() => {
+    QRCode.toCanvas(ref.current!, text, { errorCorrectionLevel: ecl, margin: 2, width: 720 })
+  }, [text, ecl])
   return (
     <canvas
       ref={ref}

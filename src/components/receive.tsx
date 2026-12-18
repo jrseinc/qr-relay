@@ -31,6 +31,7 @@ export function Receive() {
   const [done, setDone] = useState<Done | null>(null)
   const [left, setLeft] = useState(0)
   const [camError, setError] = useState('')
+  const [cam, setCam] = useState('')
   const error = window.isSecureContext
     ? camError
     : 'The camera only works on HTTPS or localhost. Open this page on the laptop via localhost, or deploy it with HTTPS.'
@@ -54,10 +55,13 @@ export function Receive() {
     ;(async () => {
       stream = await navigator.mediaDevices.getUserMedia({
         audio: false,
-        video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } },
+        // 60 fps where the camera has it: each code needs about two clean camera frames, so the frame rate caps the speed.
+        video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 60 } },
       })
       if (!live) return stream.getTracks().forEach((t) => t.stop())
       const v = video.current!
+      const { width, height, frameRate } = stream.getVideoTracks()[0].getSettings()
+      setCam(`Camera: ${width}×${height} at ${Math.round(frameRate ?? 0)} fps`)
       v.srcObject = stream
       await v.play()
       const native = await nativeDetector()
@@ -75,7 +79,8 @@ export function Receive() {
             }).then((r) => [r.data], () => [])
         if (!live) break
         codes.forEach(onScan)
-        await new Promise(requestAnimationFrame)
+        // Wait for the camera's next frame, not the screen's: no time spent rescanning a frame already read.
+        await new Promise((r) => ('requestVideoFrameCallback' in v ? v.requestVideoFrameCallback(r) : requestAnimationFrame(r)))
       }
     })().catch((e) => live && setError(`Couldn't start the camera: ${e}`))
     return () => {
@@ -119,6 +124,7 @@ export function Receive() {
                   ? `${left > 0 ? `About ${fmtDuration(left)} left. ` : ''}Keep the phone steady; missed codes come round again in the loop.`
                   : 'Hold the phone up to the camera with the code showing.'}
               </p>
+              {cam && <p className="mt-1 text-[13px] text-muted-foreground">{cam}</p>}
               {rx && (
                 <div className="mt-4 grid grid-cols-[repeat(auto-fill,minmax(14px,1fr))] gap-1" aria-hidden>
                   {rx.parts.map((p, i) => (
