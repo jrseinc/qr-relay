@@ -9,7 +9,7 @@
     "lint": "oxlint",
     "preview": "vite preview",
     "test": "node src/lib/protocol.test.ts",
-    "tunnel": "cloudflared tunnel --url http://localhost:5188"
+    "tunnel": "trap 'kill 0' EXIT; vite & cloudflared tunnel --metrics 127.0.0.1:20241 --url http://localhost:5188"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",

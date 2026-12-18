@@ -13,7 +13,7 @@ Everything runs in the browser. Nothing is uploaded or stored.
 npm install
 npm run dev      # http://localhost:5188, also on your LAN
 npm test         # transfer protocol self-check
-npm run tunnel   # public HTTPS URL via Cloudflare quick tunnel
+npm run tunnel   # dev server + public HTTPS URL via Cloudflare quick tunnel
 ```
 
 The camera needs HTTPS or localhost. Pushes to `main` deploy to GitHub Pages.

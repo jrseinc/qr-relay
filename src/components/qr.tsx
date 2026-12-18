@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import QRCode from 'qrcode'
 import { cn } from '@/lib/utils'
 
@@ -20,15 +20,33 @@ export function Qr({ text, className, label }: { text: string; className?: strin
 
 declare const __LAN_IP__: string
 
-// On localhost the phone can't reach "localhost", so swap in the laptop's LAN address.
-export function senderUrl() {
+// On localhost the phone can't reach "localhost": prefer the Cloudflare tunnel if one is running, else the laptop's LAN address.
+export function senderUrl(tunnel = '') {
+  if (tunnel) return `https://${tunnel}${location.pathname}#send`
   const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)
   const host = local && __LAN_IP__ ? `${__LAN_IP__}${location.port ? `:${location.port}` : ''}` : location.host
   return `${location.protocol}//${host}${location.pathname}#send`
 }
 
+// Dev server only: ask for the tunnel hostname, retrying until cloudflared has one (it takes a few seconds to start).
+function useTunnel() {
+  const [host, setHost] = useState('')
+  useEffect(() => {
+    if (!import.meta.env.DEV || location.hostname.endsWith('.trycloudflare.com')) return
+    let live = true
+    const poll = () =>
+      fetch('/tunnel-host')
+        .then((r) => r.json())
+        .then((j: { hostname?: string }) => (j.hostname ? live && setHost(j.hostname) : Promise.reject()))
+        .catch(() => live && setTimeout(poll, 3000))
+    poll()
+    return () => { live = false }
+  }, [])
+  return host
+}
+
 export function PhoneLink({ className }: { className?: string }) {
-  const url = senderUrl()
+  const url = senderUrl(useTunnel())
   return (
     <div className={cn('flex flex-col gap-4 rounded-3xl bg-blush p-6 text-blush-ink', className)}>
       <div>
