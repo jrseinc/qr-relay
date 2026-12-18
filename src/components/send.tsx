@@ -215,7 +215,8 @@ function Display(props: {
   const k = Math.min(per, n) // codes on screen
   // Code numbers count up forever: 0..n-1 are the blocks themselves (one plain pass), then recovery codes.
   // Each displayed code also gets the next sequence number. Blocks the receiver asked for by sound go first.
-  const [view, setView] = useState({ seq: 0, syms: Array.from({ length: k }, (_, j) => j), next: k })
+  // queued/replayed mirror the replay queue for the screen: what the receiver asked for, waiting and already shown.
+  const [view, setView] = useState({ seq: 0, syms: Array.from({ length: k }, (_, j) => j), next: k, queued: [] as number[], at: 0, replayed: [] as number[] })
   const cursor = useRef(k)
   const queue = useRef<number[]>([])
   const [playing, setPlaying] = useState(true)
@@ -235,67 +236,79 @@ function Display(props: {
         const q = queue.current.shift()!
         if (!syms.includes(q)) syms.push(q)
       }
+      const replays = syms.length
       while (syms.length < k) syms.push(cursor.current++)
-      setView((v) => ({ seq: v.seq + k, syms, next: cursor.current }))
+      setView((v) => ({
+        seq: v.seq + k, syms, next: cursor.current, queued: [...queue.current], at: Date.now(),
+        replayed: replays ? [...syms.slice(0, replays).reverse(), ...v.replayed].slice(0, REPLAYED_SHOWN) : v.replayed,
+      }))
     }, ms)
     return () => clearInterval(t)
   }, [n, k, ms, playing])
 
   const codes = useMemo(() => view.syms.slice(0, k).map((sym, j) => ({ sym, text: stamp(enc.frame(sym), view.seq + j, mode) })), [view, k, enc, mode])
+  // Newest snapshot of the replay queue: a tick drains it, a heard request fills it (even while paused).
+  const queued = heard.log.at > view.at ? heard.log.queued : view.queued
   const at = Math.min(view.next, n)
   const recovery = Math.max(0, view.next - n)
   return (
-    <div className="mx-auto flex w-full max-w-xl flex-col items-center gap-5">
-      {name && <p className="w-full truncate text-[15px] font-semibold">Sending {name}</p>}
-      <div
-        className={cn(
-          'grid w-full gap-3 rounded-3xl bg-white p-2 shadow-[0_20px_60px_-20px_rgb(0_168_107/0.5)] ring-8 ring-brand',
-          k === 2 ? 'max-w-[min(100%,34vh)]' : 'max-w-[min(100%,68vh)]',
-          k === 4 && 'grid-cols-2',
-        )}
-      >
-        {/* Keyed by slot, not frame: each canvas stays put and is redrawn, instead of being replaced by a blank one every tick. */}
-        {codes.map(({ sym, text }, j) => (
-          <Qr key={j} ecl={FRAME_ECL} text={text} label={n === 1 ? 'QR code to scan' : sym < n ? `QR code ${sym + 1} of ${n}` : 'Recovery QR code'} />
-        ))}
-      </div>
-
-      {n > 1 && (
-        <div className="flex w-full flex-col gap-3">
-          <div className="flex items-center justify-between gap-3 text-[15px]">
-            <span className="font-semibold">
-              {recovery ? `${recovery.toLocaleString()} recovery code${recovery > 1 ? 's' : ''} sent` : `${Math.floor((at * 100) / n)}% shown`}
-            </span>
-            <span className="text-muted-foreground">One pass takes about {fmtDuration(Math.ceil(n / k) * ms)}</span>
-          </div>
-          <div className="h-2 overflow-hidden rounded-full bg-muted">
-            <div className="h-full rounded-full bg-brand" style={{ width: `${(at / n) * 100}%` }} />
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button variant="outline" className="h-11 w-11" aria-label={playing ? 'Pause' : 'Play'} onClick={() => setPlaying(!playing)}>
-              {playing ? <Pause /> : <Play />}
-            </Button>
-            <Controls speed={speed} onAuto={() => heard.state !== 'on' && heard.start()} />
-          </div>
-          {speed.auto && <p className="text-[13px] text-muted-foreground">Auto: {describe(speed)}, set by the receiver as its camera allows.</p>}
-          <Listen heard={heard} auto={speed.auto} />
+    <div className="flex flex-col gap-6 lg:flex-row">
+      {/* The codes fill the viewport below the top bar; a size container lets them grow to whichever side runs out first. */}
+      <div className="flex h-[calc(100dvh-6.5rem)] w-full min-w-0 shrink-0 items-center justify-center p-2 [container-type:size] sm:h-[calc(100dvh-7.5rem)] lg:w-auto lg:flex-1">
+        <div
+          className={cn(
+            'grid gap-3 rounded-3xl bg-white p-2 shadow-[0_20px_60px_-20px_rgb(0_168_107/0.5)] ring-8 ring-brand',
+            k === 1 && 'w-[min(100cqw,100cqh)]',
+            k === 2 && 'w-[min(100cqw,200cqh)] grid-cols-2',
+            k === 4 && 'w-[min(100cqw,100cqh)] grid-cols-2',
+          )}
+        >
+          {/* Keyed by slot, not frame: each canvas stays put and is redrawn, instead of being replaced by a blank one every tick. */}
+          {codes.map(({ sym, text }, j) => (
+            <Qr key={j} ecl={FRAME_ECL} text={text} label={n === 1 ? 'QR code to scan' : sym < n ? `QR code ${sym + 1} of ${n}` : 'Recovery QR code'} />
+          ))}
         </div>
-      )}
-
-      <p className="w-full rounded-2xl bg-muted p-4 text-[15px]">
-        Checksum <code className="font-mono font-semibold">{enc.crc}</code>. The receiver shows the same code once everything has arrived intact.
-        Turn your brightness up and hold the sender about 20–30 cm from the receiver's camera.
-        {k > 1 && ' Several codes at once need Chrome or Edge on the receiver.'}
-      </p>
-
-      <div className="flex w-full flex-wrap gap-2">
-        <Button variant="outline" className="h-11 flex-1 px-4 text-[15px]" onClick={onBack}>
-          <ArrowLeft /> Edit
-        </Button>
-        <Button className="h-11 flex-1 px-4 text-[15px]" onClick={onDone}>
-          <Check /> Done, clear it
-        </Button>
       </div>
+
+      <aside className="flex w-full shrink-0 flex-col gap-4 lg:h-[calc(100dvh-7.5rem)] lg:w-[380px] lg:overflow-y-auto">
+        {name && <p className="w-full truncate text-[15px] font-semibold">Sending {name}</p>}
+        {n > 1 && (
+          <div className="flex w-full flex-col gap-3">
+            <div className="flex items-center justify-between gap-3 text-[15px]">
+              <span className="font-semibold">
+                {recovery ? `${recovery.toLocaleString()} recovery code${recovery > 1 ? 's' : ''} sent` : `${Math.floor((at * 100) / n)}% shown`}
+              </span>
+              <span className="text-muted-foreground">One pass takes about {fmtDuration(Math.ceil(n / k) * ms)}</span>
+            </div>
+            <div className="h-2 overflow-hidden rounded-full bg-muted">
+              <div className="h-full rounded-full bg-brand" style={{ width: `${(at / n) * 100}%` }} />
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button variant="outline" className="h-11 w-11" aria-label={playing ? 'Pause' : 'Play'} onClick={() => setPlaying(!playing)}>
+                {playing ? <Pause /> : <Play />}
+              </Button>
+            </div>
+            <Controls speed={speed} onAuto={() => heard.state !== 'on' && heard.start()} />
+            {speed.auto && <p className="text-[13px] text-muted-foreground">Auto: {describe(speed)}, set by the receiver as its camera allows.</p>}
+            <Listen heard={heard} auto={speed.auto} queued={queued} replayed={view.replayed} />
+          </div>
+        )}
+
+        <p className="w-full rounded-2xl bg-muted p-4 text-[15px]">
+          Checksum <code className="font-mono font-semibold">{enc.crc}</code>. The receiver shows the same code once everything has arrived intact.
+          Turn your brightness up and hold the sender about 20–30 cm from the receiver's camera.
+          {k > 1 && ' Several codes at once need Chrome or Edge on the receiver.'}
+        </p>
+
+        <div className="flex w-full flex-wrap gap-2">
+          <Button variant="outline" className="h-11 flex-1 px-4 text-[15px]" onClick={onBack}>
+            <ArrowLeft /> Edit
+          </Button>
+          <Button className="h-11 flex-1 px-4 text-[15px]" onClick={onDone}>
+            <Check /> Done, clear it
+          </Button>
+        </div>
+      </aside>
     </div>
   )
 }
@@ -305,7 +318,7 @@ type Heard = ReturnType<typeof useHeard>
 // Microphone side of the sound back-channel: queue the codes the receiver says it missed.
 function useHeard(id: string, n: number, queue: React.RefObject<number[]>, tune: React.RefObject<(level: number) => void>) {
   const [state, setState] = useState<'off' | 'starting' | 'on' | string>('off')
-  const [log, setLog] = useState({ requests: 0, codes: 0, last: [] as number[], tuned: -1, at: 0, fresh: false })
+  const [log, setLog] = useState({ requests: 0, codes: 0, last: [] as number[], queued: [] as number[], tuned: -1, at: 0, fresh: false })
   const stop = useRef<(() => void) | null>(null)
   useEffect(() => () => stop.current?.(), [])
 
@@ -332,7 +345,7 @@ function useHeard(id: string, n: number, queue: React.RefObject<number[]>, tune:
           const at = Date.now()
           setLog((l) => ({
             requests: l.requests + (ask.length ? 1 : 0), codes: l.codes + ask.length,
-            last: ask, tuned: level < LADDER.length ? level : -1, at, fresh: true,
+            last: ask, queued: [...queue.current], tuned: level < LADDER.length ? level : -1, at, fresh: true,
           }))
           setTimeout(() => setLog((l) => (l.at === at ? { ...l, fresh: false } : l)), 2000) // highlight for 2 s
         }
@@ -358,7 +371,26 @@ function useHeard(id: string, n: number, queue: React.RefObject<number[]>, tune:
   return { state, log, start, off }
 }
 
-function Listen({ heard, auto }: { heard: Heard; auto: boolean }) {
+const REPLAYED_SHOWN = 12 // recent replays kept on screen
+
+// Block numbers as chips: yellow while waiting in the replay queue, green once shown again.
+function Chips({ title, syms, className }: { title: string; syms: number[]; className: string }) {
+  if (!syms.length) return null
+  return (
+    <div className="flex flex-col gap-1">
+      <span className="text-[13px] text-muted-foreground">{title}</span>
+      <div className="flex flex-wrap gap-1">
+        {syms.map((s, i) => (
+          <span key={`${s}-${i}`} className={cn('rounded-md px-1.5 py-0.5 font-mono text-[13px] font-semibold text-black', className)}>
+            {s + 1}
+          </span>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+function Listen({ heard, auto, queued, replayed }: { heard: Heard; auto: boolean; queued: number[]; replayed: number[] }) {
   const { state, log, start, off } = heard
   const fresh = log.fresh
 
@@ -375,33 +407,37 @@ function Listen({ heard, auto }: { heard: Heard; auto: boolean }) {
             ? state
             : auto
               ? 'Auto needs this: the receiver sets the speed by near-silent sound. Uses the microphone; nothing is recorded.'
-              : 'The receiver can ask, by near-silent sound, for codes it missed. Uses the microphone; nothing is recorded.'}
+              : 'When the receiver\'s camera misses a code, it can ask for it again with near-silent sound. Turn this on and its requests show up here, and the sender shows those codes next. Uses the microphone; nothing is recorded.'}
         </p>
       </div>
     )
   return (
-    <div
-      role="status"
-      className={cn(
-        'flex flex-wrap items-center gap-3 rounded-2xl p-3 text-[15px] transition-colors duration-500',
-        fresh ? 'bg-brand text-brand-ink' : 'bg-muted',
-      )}
-    >
-      <Mic className={cn('size-5 shrink-0', !fresh && 'animate-pulse')} />
-      <span className="flex-1">
-        {fresh && log.tuned >= 0 && !log.last.length
-          ? auto
-            ? `The receiver set the speed: ${describe(LADDER[log.tuned])}`
-            : 'The receiver asked for Auto speed. Pick Auto to let it.'
-          : fresh
-          ? `Heard a request: replaying code${log.last.length > 1 ? 's' : ''} ${log.last.map((i) => i + 1).join(', ')}`
-          : log.requests
-            ? `Listening. ${log.requests} request${log.requests > 1 ? 's' : ''} heard, ${log.codes} code${log.codes > 1 ? 's' : ''} replayed.`
-            : 'Listening for replay requests…'}
-      </span>
-      <Button variant="ghost" className="h-9 px-3" onClick={off}>
-        <MicOff /> Stop
-      </Button>
+    <div className="flex flex-col gap-3">
+      <div
+        role="status"
+        className={cn(
+          'flex flex-wrap items-center gap-3 rounded-2xl p-3 text-[15px] transition-colors duration-500',
+          fresh ? 'bg-brand text-brand-ink' : 'bg-muted',
+        )}
+      >
+        <Mic className={cn('size-5 shrink-0', !fresh && 'animate-pulse')} />
+        <span className="flex-1">
+          {fresh && log.tuned >= 0 && !log.last.length
+            ? auto
+              ? `The receiver set the speed: ${describe(LADDER[log.tuned])}`
+              : 'The receiver asked for Auto speed. Pick Auto to let it.'
+            : fresh
+            ? `The receiver missed code${log.last.length > 1 ? 's' : ''} ${log.last.map((i) => i + 1).join(', ')}: showing ${log.last.length > 1 ? 'them' : 'it'} next`
+            : log.requests
+              ? `Listening. ${log.codes} missed code${log.codes > 1 ? 's' : ''} asked for so far.`
+              : 'Listening. No missed codes asked for yet.'}
+        </span>
+        <Button variant="ghost" className="h-9 px-3" onClick={off}>
+          <MicOff /> Stop
+        </Button>
+      </div>
+      <Chips title={`Waiting to be shown again (${queued.length})`} syms={queued} className="bg-amber-300" />
+      <Chips title="Shown again, newest first" syms={replayed} className="bg-emerald-500" />
     </div>
   )
 }
