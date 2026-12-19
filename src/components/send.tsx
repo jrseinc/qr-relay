@@ -259,7 +259,9 @@ function Display(props: {
   const codes = useMemo(() => view.syms.slice(0, k).map((sym, j) => ({ sym, text: stamp(enc.frame(sym), view.seq + j, mode) })), [view, k, enc, mode])
   // Newest snapshot of the replay queue: a tick drains it, a heard request fills it (even while paused).
   const queued = heard.log.at > view.at ? heard.log.queued : view.queued
-  const at = Math.min(view.next, n)
+  // Codes started so far, counted in passes of n: pass 1 is the plain blocks, every later pass n recovery codes.
+  const pass = Math.ceil(view.next / n)
+  const inPass = view.next - (pass - 1) * n
   const recovery = Math.max(0, view.next - n)
   return (
     <div className="flex flex-col gap-6 lg:flex-row">
@@ -286,13 +288,16 @@ function Display(props: {
           <div className="flex w-full flex-col gap-3">
             <div className="flex items-center justify-between gap-3 text-[15px]">
               <span className="font-semibold">
-                {recovery ? `${recovery.toLocaleString()} recovery code${recovery > 1 ? 's' : ''} sent` : `${Math.floor((at * 100) / n)}% shown`}
+                Pass {pass} · {Math.floor((inPass * 100) / n)}%
               </span>
               <span className="text-muted-foreground">One pass takes about {fmtDuration(Math.ceil(n / k) * ms)}</span>
             </div>
             <div className="h-2 overflow-hidden rounded-full bg-muted">
-              <div className="h-full rounded-full bg-brand" style={{ width: `${(at / n) * 100}%` }} />
+              <div className="h-full rounded-full bg-brand" style={{ width: `${(inPass / n) * 100}%` }} />
             </div>
+            <p className="text-[13px] text-muted-foreground">
+              {recovery ? `${recovery.toLocaleString()} recovery code${recovery > 1 ? 's' : ''} sent so far` : 'Plain pass: each block once, then recovery codes'}
+            </p>
             <div className="flex flex-wrap items-center gap-2">
               <Button variant="outline" className="h-11 w-11" aria-label={playing ? 'Pause' : 'Play'} onClick={() => setPlaying(!playing)}>
                 {playing ? <Pause /> : <Play />}
