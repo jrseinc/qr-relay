@@ -248,6 +248,15 @@ export function Receive() {
     return () => clearInterval(t)
   }, [speaker, done])
 
+  // Sound on from the start: the tones speed the transfer up. The click that opened the receiver, or the camera
+  // grant, normally lets it play; if not, the first tap does.
+  useEffect(() => {
+    const c = new AudioContext()
+    if (c.state !== 'running') addEventListener('pointerdown', () => c.resume().catch(() => {}), { once: true })
+    setSpeaker(c)
+    return () => void (c.state !== 'closed' && c.close())
+  }, [])
+
   const toggleSpeaker = () => {
     if (speaker) {
       speaker.close()
@@ -346,7 +355,7 @@ export function Receive() {
                   {asking.length
                     ? `Asking for code${asking.length > 1 ? 's' : ''} ${asking.map((i) => i + 1).join(', ')}…`
                     : speaker
-                      ? 'Near-silent tones from this receiver\'s speaker. Turn the volume up, and on the sender pick Auto or tap “Listen for replay requests”.'
+                      ? 'Near-silent tones from this receiver\'s speaker. Turn the volume up, and keep the sender\'s microphone on.'
                       : 'Lets this receiver set an Auto sender\'s speed, and ask it to replay what the camera missed. Needs the sender listening too.'}
                 </p>
               </div>

@@ -303,7 +303,7 @@ function Display(props: {
                 {playing ? <Pause /> : <Play />}
               </Button>
             </div>
-            <Controls speed={speed} onAuto={() => heard.state !== 'on' && heard.start()} />
+            <Controls speed={speed} onAuto={() => heard.state !== 'on' && heard.state !== 'starting' && heard.start()} />
             {speed.auto && <p className="text-[13px] text-muted-foreground">Auto: {describe(speed)}, set by the receiver as its camera allows.</p>}
             <Listen heard={heard} auto={speed.auto} queued={queued} replayed={view.replayed} />
           </div>
@@ -335,15 +335,24 @@ function useHeard(id: string, n: number, queue: React.RefObject<number[]>, tune:
   const [state, setState] = useState<'off' | 'starting' | 'on' | string>('off')
   const [log, setLog] = useState({ requests: 0, codes: 0, last: [] as number[], queued: [] as number[], tuned: -1, at: 0, fresh: false })
   const stop = useRef<(() => void) | null>(null)
-  useEffect(() => () => stop.current?.(), [])
+  const run = useRef(0) // bumped on stop, so a start still waiting on the permission prompt drops its stream
+  const off = () => {
+    run.current++
+    stop.current?.()
+    stop.current = null
+    setState('off')
+  }
 
   const start = async () => {
+    const me = ++run.current
     setState('starting')
     try {
       // The browser's voice processing would filter out the tones, so ask for the raw signal.
       const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } })
+      if (me !== run.current) return stream.getTracks().forEach((t) => t.stop())
       const ctx = new AudioContext()
-      await ctx.resume()
+      // Normally allowed to run (the click that started sending, or the mic grant); if not, the first tap starts it.
+      if (ctx.state !== 'running') addEventListener('pointerdown', () => ctx.resume().catch(() => {}), { once: true })
       const src = ctx.createMediaStreamSource(stream)
       // ponytail: ScriptProcessorNode is deprecated but runs everywhere with no extra module; move to an AudioWorklet if browsers drop it.
       const proc = ctx.createScriptProcessor(4096, 1, 1)
@@ -375,14 +384,19 @@ function useHeard(id: string, n: number, queue: React.RefObject<number[]>, tune:
       }
       setState('on')
     } catch (e) {
-      setState(`Couldn't use the microphone: ${e}`)
+      if (me !== run.current) return
+      setState(
+        (e as Error).name === 'NotAllowedError'
+          ? 'Microphone blocked. That\'s fine: codes still go across, just without replay requests and Auto. To turn it on, allow the microphone in the browser\'s site settings.'
+          : `Couldn't use the microphone: ${e}`,
+      )
     }
   }
-  const off = () => {
-    stop.current?.()
-    stop.current = null
-    setState('off')
-  }
+  // On by default: replay requests and Auto make transfers faster. The browser asks once; blocking is fine.
+  useEffect(() => {
+    if (window.isSecureContext && n > 1) start() // one code needs no replays
+    return off
+  }, [])
   return { state, log, start, off }
 }
 
@@ -415,10 +429,12 @@ function Listen({ heard, auto, queued, replayed }: { heard: Heard; auto: boolean
     return (
       <div className="flex flex-col gap-1">
         <Button variant="outline" className="h-11 w-fit px-4 text-[15px]" disabled={state === 'starting'} onClick={start}>
-          <Mic /> Listen for replay requests
+          <Mic /> {state === 'off' || state === 'starting' ? 'Listen for replay requests' : 'Try the microphone again'}
         </Button>
         <p className="text-[13px] text-muted-foreground">
-          {state !== 'off' && state !== 'starting'
+          {state === 'starting'
+            ? 'Your browser asks to use the microphone. Pick Allow for faster transfers: the receiver can ask for missed codes and set the speed by near-silent sound. Nothing is recorded. Block is fine too.'
+            : state !== 'off'
             ? state
             : auto
               ? 'Auto needs this: the receiver sets the speed by near-silent sound. Uses the microphone; nothing is recorded.'
