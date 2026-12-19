@@ -267,7 +267,9 @@ export function Receive() {
     setDone(null)
   }
 
-  const got = rx?.got ?? 0
+  // Blocks solved lag far behind on a late join: recovery codes mix several blocks and mostly solve together
+  // at the end. Codes taken in (about k * 1.03 finish it, as for the time left) track it steadily.
+  const pct = rx ? Math.min(99, Math.floor(Math.max(rx.got / rx.k, rx.syms / (rx.k * 1.03)) * 100)) : 0
 
   return (
     <div className="grid gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
@@ -288,7 +290,7 @@ export function Receive() {
             </div>
             <div className="rounded-3xl bg-muted p-5">
               <p className="text-xl leading-tight font-extrabold">
-                {rx ? `Received ${Math.floor((got * 100) / rx.k)}%` : 'Waiting for a QR code'}
+                {rx ? `Received ${pct}%` : 'Waiting for a QR code'}
               </p>
               <p className="mt-1 text-[15px] text-muted-foreground">
                 {rx
