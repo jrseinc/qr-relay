@@ -155,14 +155,17 @@ export function Receive() {
     let stream: MediaStream | undefined
     let engine: ReturnType<typeof QrScanner.createQrEngine> | undefined
     ;(async () => {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: false,
-        // 60 fps where the camera has it: each code needs about two clean camera frames, so the frame rate caps the speed.
-        video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 60 } },
-      })
+      // 60 fps where the camera has it: each code needs about two clean camera frames, so the frame rate caps the speed.
+      const want = { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 60 } }
+      stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: want })
       if (!live) return stream.getTracks().forEach((t) => t.stop())
+      const track = stream.getVideoTracks()[0]
+      // "ideal" weighs frame rate against size, so a camera with 1080p at 30 fps and 720p at 60 is often opened at
+      // 1080p 30. Where it lists 60 fps, insist on it (the sharpest mode that keeps it); if refused, keep the best it gave.
+      if ((track.getCapabilities?.().frameRate?.max ?? 0) >= 59 && (track.getSettings().frameRate ?? 0) < 59)
+        await track.applyConstraints({ ...want, frameRate: { min: 59 } }).catch(() => {})
       const v = video.current!
-      const { width, height, frameRate } = stream.getVideoTracks()[0].getSettings()
+      const { width, height, frameRate } = track.getSettings()
       setCam(`Camera: ${width}×${height} at ${Math.round(frameRate ?? 0)} fps${(await native) ? `, reading ${IN_FLIGHT} frames at once in the background` : ''}`)
       v.srcObject = stream
       await v.play()
